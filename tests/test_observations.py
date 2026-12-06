@@ -89,7 +89,7 @@ class ObservationStoreTests(unittest.TestCase):
         result = local_terrain(map_data, (unit(1, point=(2, 1)),), radius=1)
         self.assertEqual(result["origin"], [1, 0])
         self.assertEqual(result["rows"], ["...", "~#.", ".=."])
-        self.assertIn("outside is unknown", result["note"])
+        self.assertIn("вне окна — неизвестность", result["note"])
 
     def test_fast_only_gets_assigned_squad_and_nearby_enemies(self):
         store = ObservationStore()

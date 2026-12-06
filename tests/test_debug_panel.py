@@ -17,7 +17,7 @@ class DebugPanelTests(unittest.TestCase):
             with urllib.request.urlopen(f"http://127.0.0.1:{panel.port}/api/summary", timeout=2) as response:
                 self.assertEqual(json.loads(response.read())["status"], "failed")
             with urllib.request.urlopen(f"http://127.0.0.1:{panel.port}/", timeout=2) as response:
-                self.assertIn(b"Internal verification only", response.read())
+                self.assertIn("Только для внутренней проверки".encode("utf-8"), response.read())
         finally:
             panel.stop()
         self.assertIsNone(panel.server)

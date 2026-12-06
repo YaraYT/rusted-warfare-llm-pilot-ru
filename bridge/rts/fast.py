@@ -222,9 +222,9 @@ class FastLayer:
                 {
                     "role": "system",
                     "content": (
-                        "Choose one supplied option for this squad only. "
-                        "Reply with exactly one option ID and nothing else. "
-                        "Never split forces, change production, or modify the task."
+                        "Выберите один из предложенных вариантов только для этого отряда. "
+                        "Ответьте ровно одним идентификатором варианта и ничем более. "
+                        "Никогда не делите силы, не меняйте производство и не изменяйте задачу."
                     ),
                 },
                 {"role": "user", "content": prompt},

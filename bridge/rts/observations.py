@@ -290,7 +290,7 @@ def strategic_terrain(map_data: Mapping[str, Any], base: GridPoint) -> dict[str,
         "resources_reachable_by_land": reachable,
         "resources_beyond_base_land": beyond,
         "nearest_water": {"cell": [nearest[1], nearest[2]], "distance_cells": nearest[0]} if nearest else None,
-        "note": "Terrain connectivity only; no safety or enemy position is inferred. The model chooses the strategy.",
+        "note": "Только связность рельефа; безопасность и позиции противника из неё не определяются. Стратегию выбирает модель.",
     }
 
 
@@ -314,7 +314,7 @@ def local_terrain(map_data: Mapping[str, Any], units: tuple[UnitObservation, ...
         "origin": [left, top],
         "rows": [row[left:right] for row in rows[top:bottom]],
         "legend": map_data.get("legend", {}),
-        "note": "Only this exact terrain window is known. Buildings and units are listed separately; outside is unknown.",
+        "note": "Известно только это точное окно рельефа. Здания и единицы перечислены отдельно; вне окна — неизвестность.",
     }
 
 

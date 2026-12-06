@@ -737,8 +737,8 @@ class RTSRuntime:
                     current.seq,
                     _fast_team_summary(squad_id, task, team),
                     (
-                        FastOption("KEEP", "Keep the current command; issue no new command"),
-                        FastOption("MOVE", f"Move to the task target {task.target.as_list()}", move),
+                        FastOption("KEEP", "Сохранить текущую команду; новую команду не отдавать"),
+                        FastOption("MOVE", f"Двигаться к цели задачи {task.target.as_list()}", move),
                     ),
                 )
                 pending = _FastPending(
@@ -853,7 +853,7 @@ class RTSRuntime:
                 error = TaskError(str(exc), source)
                 report = TaskLoadReport(errors=(error,))
             for task in report.loaded:
-                self._feedback(actor, source, True, f"accepted task {task.task_id}", task.task_id)
+                self._feedback(actor, source, True, f"задача {task.task_id} принята", task.task_id)
             for error in report.errors:
                 self._feedback(actor, error.source, False, str(error), error.task_id)
             return report
@@ -872,7 +872,7 @@ class RTSRuntime:
                 self._order_tasks[result.order_id] = raw["task_id"]
                 self._order_layout_versions[result.order_id] = raw.get("layout_version", 1)
                 self.predicates.bind_work_order(result.order_id, raw["task_id"])
-            self._feedback(actor, source, result.stage is not ReceiptStage.FAILED, result.error or f"accepted work order {result.order_id}", result.order_id)
+            self._feedback(actor, source, result.stage is not ReceiptStage.FAILED, result.error or f"рабочий ордер {result.order_id} принят", result.order_id)
             return result
 
     def load_production(self, payload: Any, *, actor: Role, source: str = "<memory>") -> ProductionResult:
@@ -886,7 +886,7 @@ class RTSRuntime:
             if result.stage is not ReceiptStage.FAILED:
                 self._production_tasks[result.production_id] = result.task_id
                 self.predicates.bind_production(result.production_id, result.task_id)
-            self._feedback(actor, source, result.stage is not ReceiptStage.FAILED, result.error or f"accepted production {result.production_id}", result.task_id)
+            self._feedback(actor, source, result.stage is not ReceiptStage.FAILED, result.error or f"производственный план {result.production_id} принят", result.task_id)
             return result
 
     def confirm_layout(self, order_id: str, *, actor: Role, layout_version: int, layout_hash: str | None = None) -> WorkOrderResult:
@@ -1226,7 +1226,7 @@ class RTSRuntime:
                     Role.SYSTEM,
                     "roster",
                     task.task_id,
-                    f"administrative squad {squad_id} created from the explicit task",
+                    f"административный отряд {squad_id} создан из явной задачи",
                     location=task.target,
                     squad_ids=(squad_id,),
                     audience=(task.issuer, task.assignee),
@@ -1236,7 +1236,7 @@ class RTSRuntime:
                     task.assignee,
                     "<administrative-roster>",
                     True,
-                    f"created administrative squad {squad_id} for task {task.task_id}: {composition}",
+                    f"создан административный отряд {squad_id} для задачи {task.task_id}: {composition}",
                     task.task_id,
                 )
         return tuple(assigned), tuple(errors)
@@ -1259,7 +1259,7 @@ class RTSRuntime:
                 task.assignee,
                 "task",
                 task.task_id,
-                f"task {task.status.value}; target={task.target.as_list()}",
+                f"задача {task.status.value}; target={task.target.as_list()}",
                 location=task.target,
                 squad_ids=task.squad_ids,
                 audience=(task.issuer,),
@@ -1270,7 +1270,7 @@ class RTSRuntime:
                     task.task_id,
                     current.game_s,
                     max(current.game_s, min(task.due_game_s, current.game_s + 60)),
-                    f"task {task.task_id}",
+                    f"задача {task.task_id}",
                     task.status.value,
                     task.target,
                 )
@@ -1281,12 +1281,12 @@ class RTSRuntime:
         if self._result_marks.get(key) == mark:
             return
         self._result_marks[key] = mark
-        self._report_execution(task, f"work order {result.order_id}", result.stage, result.error, task.target)
+        self._report_execution(task, f"рабочий ордер {result.order_id}", result.stage, result.error, task.target)
         self._feedback(
             task.assignee,
             f"work_order:{result.order_id}",
             result.error is None and result.stage is not ReceiptStage.FAILED,
-            result.error or f"work order {result.order_id}: {result.stage.value}",
+            result.error or f"рабочий ордер {result.order_id}: {result.stage.value}",
             task.task_id,
         )
 
@@ -1296,12 +1296,12 @@ class RTSRuntime:
         if self._result_marks.get(key) == mark:
             return
         self._result_marks[key] = mark
-        self._report_execution(task, f"production {result.production_id}", result.stage, result.error, task.target)
+        self._report_execution(task, f"производственный план {result.production_id}", result.stage, result.error, task.target)
         self._feedback(
             task.assignee,
             f"production:{result.production_id}",
             result.error is None and result.stage is not ReceiptStage.FAILED,
-            result.error or f"production {result.production_id}: {result.stage.value}",
+            result.error or f"производственный план {result.production_id}: {result.stage.value}",
             task.task_id,
         )
 
@@ -1790,49 +1790,49 @@ def _map_brief(map_data: Mapping[str, Any]) -> dict[str, Any]:
         "width": map_data["width"],
         "height": map_data["height"],
         "resource_cells": resources,
-        "terrain_note": "terrain rows are not included; do not infer passability from this resource brief",
+        "terrain_note": "строки рельефа не включены; не делайте выводов о проходимости из этого краткого перечня ресурсов",
     }
 
 
 def _role_agents(role: Role) -> str:
     labels = {
-        Role.COMMANDER: "总指挥",
-        Role.LAND: "陆军中层",
-        Role.BUILD: "建造中层",
-        Role.AIR: "空军中层",
-        Role.NAVY: "海军中层",
+        Role.COMMANDER: "Главнокомандующий",
+        Role.LAND: "Средний уровень: армия",
+        Role.BUILD: "Средний уровень: строительство",
+        Role.AIR: "Средний уровень: авиация",
+        Role.NAVY: "Средний уровень: флот",
     }
     permissions = {
         Role.COMMANDER: "`tasks/*.json`",
-        Role.BUILD: "`tasks/*.json`、`work_orders/*.json`、`production/*.json`",
-        Role.LAND: "`tasks/*.json`、`production/*.json`",
-        Role.AIR: "`tasks/*.json`、`production/*.json`",
-        Role.NAVY: "`tasks/*.json`、`production/*.json`",
+        Role.BUILD: "`tasks/*.json`, `work_orders/*.json`, `production/*.json`",
+        Role.LAND: "`tasks/*.json`, `production/*.json`",
+        Role.AIR: "`tasks/*.json`, `production/*.json`",
+        Role.NAVY: "`tasks/*.json`, `production/*.json`",
     }
     if role is Role.COMMANDER:
-        autonomy = "没有任务不得产生游戏动作；你只通过 tasks 表达指挥意图。"
+        autonomy = "Без задач нельзя производить игровые действия; вы выражаете командные намерения только через tasks."
     else:
-        autonomy = "没有任务不得产生游戏动作；可在上述权限内自主创建或修改任务，不必等待总指挥逐项批准。"
-    return f"""# {labels[role]}岗位纪律
+        autonomy = "Без задач нельзя производить игровые действия; в рамках указанных полномочий вы можете самостоятельно создавать или изменять задачи, не дожидаясь утверждения каждого пункта главнокомандующим."
+    return f"""# Должностная дисциплина: {labels[role]}
 
-- 每轮只依据本轮 prompt 的 `facts`、`inbox`、`tasks`、`journal`、`roster`、`examples`；禁止搜索或读取旧运行、设计文档、源码或其他角色目录。
-- 文件权限：只能写当前目录的 {permissions[role]}。
+- Каждый раунд опирайтесь только на `facts`, `inbox`, `tasks`, `journal`, `roster`, `examples` из prompt текущего раунда; запрещено искать или читать старые запуски, проектные документы, исходный код или каталоги других ролей.
+- Права на файлы: писать можно только {permissions[role]} в текущем каталоге.
 - {autonomy}
-- 需要行动时必须写当前角色目录下有权限的 JSON 文件；写完本轮全部文件再回复，回复前的内容只是草稿，不会执行；回复只简述已写内容，回复不充当任务或工单。
-- 新建工单的 `target` 是实际占地左上角格子；从施工单位的 `action_details` 中找到动作对应的真实 `target_type` 和 `footprint`，`building` 必须与 `target_type` 一致，`footprint` 复制真实 `[w,h]`，不得猜测。局部地形与真实占地逐格核对，海厂必须完整落在水域，陆厂必须完整落在可建陆地。
-- 所有游戏时间及 `base_seq`、`map_version` 等版本信息均取当前 `facts`，不得沿用示例或旧轮次。
-- 慢层写入可能耗时数十秒；非紧急任务、工单和生产至少预留 300 游戏秒，路程或施工更久时应继续增加，不得因示例较短而缩短。
-- 任务必须写清目标格子坐标和可观察的成功标准；修改同名 `task_id` 时必须将 `revision` 加 1。
-- 只能使用本轮 `predicate_guide` 中列出的完成或失败条件，不得自造名称；需要单位行动时必须在 `squad_ids` 写明执行队伍。
-- 同一战队同一时间只能执行一个任务；多项建造按顺序写进同一工单，不要并行创建多个占用同一战队的任务。
-- 快速层只管战斗：只有任务明确写 `kind: "combat"` 且 `fast_enabled: true` 才可启用；生产、集结和普通移动禁止启用。建设席只能生产建造、施工或运输支援单位，战斗兵种归对应军种中层负责。
-- 中层收到总指挥分配给本角色的任务时优先执行该任务；执行文件的 `task_id` 必须使用该任务编号，不得另建重复任务。若成功条件指定了工单编号，`order_id` 必须一致。
-- 生产单位只能写 `production/*.json`；`work_orders/*.json` 只用于建筑建造、原建筑升级或回收。已失败或完成的任务不能复活，需要新行动时使用新的 `task_id`。
-- `upgrade` 工单的每项必须明确 `kind` 为 `upgrade`、`target_unit_id`（现有建筑 id）、`target`（建筑当前格子）、`footprint`（当前占地）、`action`（该建筑的升级动作 id）和 `building`（升级后的建筑类型）。任务战队提供的 builders 只是负责该工单的施工队，实际动作只选中 `target_unit_id`；不能新建、自动选择目标或挪动位置。
-- `upgrade` 的队列回执 `accepted` 不等于完成；必须继续观察同一 `target_unit_id` 在原 `target` 和 `footprint` 上变为指定 `building`，且完工进度达到 1，才可完成工单。
-- 采集器必须选择本轮 `map.resource_cells` 中的精确资源格子；没有资源信息时不得猜矿点，也不能把普通空格当作资源。
-- 不要为等待中的任务编造 `work_orders` 或 `production` 执行文件；`examples` 仅说明格式，示例值不是事实，禁止照抄。
-- 任务或执行文件被接受后查看 `feedback` 和后续任务状态；`accepted` 只表示接受，不等于完成。
+- Когда нужно действие, пишите JSON-файлы с разрешёнными именами в каталоге своей роли; отвечайте только после записи всех файлов раунда — до ответа содержимое считается черновиком и не исполняется; в ответе лишь кратко перечислите записанное, сам ответ не является задачей или рабочим ордером.
+- `target` нового рабочего ордера — клетка левого верхнего угла фактической площади застройки; из `action_details` строительной единицы возьмите настоящие `target_type` и `footprint` для этого действия, `building` должен совпадать с `target_type`, `footprint` скопируйте из реального `[w,h]`, угадывать запрещено. Сверяйте локальный рельеф и реальную площадь постройки клетка за клеткой: морской завод должен полностью находиться в воде, сухопутный завод — полностью на пригодной для застройки земле.
+- Все значения игрового времени и версий (`base_seq`, `map_version` и т.п.) берите только из текущих `facts`, не переносите их из примеров или прошлых раундов.
+- Запись в медленном слое может занять десятки секунд; для несрочных задач, ордеров и производства закладывайте не менее 300 игровых секунд, а при долгой дороге или стройке — ещё больше; не сокращайте срок из-за коротких примеров.
+- В задаче должны быть указаны координаты целевой клетки и наблюдаемые критерии успеха; при изменении задачи с тем же `task_id` увеличивайте `revision` на 1.
+- Используйте только условия успеха и неудачи, перечисленные в `predicate_guide` текущего раунда, не придумывайте собственных названий; когда требуются действия единиц, обязательно указывайте исполняющие отряды в `squad_ids`.
+- Один отряд одновременно выполняет только одну задачу; несколько построек записывайте по порядку в один рабочий ордер, не создавайте параллельно несколько задач, занимающих один и тот же отряд.
+- Быстрый слой отвечает только за бой: включать его можно, лишь когда в задаче явно указаны `kind: \"combat\"` и `fast_enabled: true`; для производства, сбора и обычных перемещений он запрещён. Строительная роль может производить только строительные, монтажные или транспортно-обеспечивающие единицы; боевые рода войск относятся к соответствующим средним ролям.
+- Если главнокомандующий назначил вашей роли задачу, выполняйте её в первую очередь; в файлах исполнения используйте именно этот `task_id`, не создавайте дублирующую задачу. Если в условии успеха указан номер ордера, `order_id` должен совпадать.
+- Производство единиц записывается только в `production/*.json`; `work_orders/*.json` используется только для строительства зданий, модернизации существующих зданий или их утилизации. Проваленные или завершённые задачи нельзя возрождать — для новых действий берите новый `task_id`.
+- Каждый пункт ордера `upgrade` должен явно содержать: `kind` равный `upgrade`, `target_unit_id` (id существующего здания), `target` (текущая клетка здания), `footprint` (текущая площадь), `action` (id действия модернизации этого здания) и `building` (тип здания после модернизации). builders из отряда задачи — лишь строительная бригада, отвечающая за ордер; само действие выбирает только `target_unit_id`; нельзя строить заново, выбирать цель автоматически или перемещать её.
+- Квитанция `accepted` у ордера `upgrade` не означает завершения; ордер можно завершить, только убедившись, что тот же `target_unit_id` на прежних `target` и `footprint` превратился в указанное `building` и прогресс постройки достиг 1.
+- Экстрактор должен выбираться по точным ресурсным клеткам из `map.resource_cells` текущего раунда; если данных о ресурсах нет, не угадывайте месторождения и не считайте обычные пустые клетки ресурсами.
+- Не выдумывайте файлы исполнения `work_orders` или `production` для задач в ожидании; `examples` показывают только формат, примерные значения — не факты, копировать их запрещено.
+- После приёма задач или файлов исполнения проверяйте `feedback` и последующие статусы задач; `accepted` означает лишь принятие, а не завершение.
 """
 
 
@@ -1853,7 +1853,7 @@ def _role_examples(role: Role) -> dict[str, Any]:
         "map_version": 1,
         "revision": 1,
     }
-    result = {"task": task, "note": "Replace every example value with explicit current battle facts."}
+    result = {"task": task, "note": "Замените каждое примерное значение явными текущими боевыми фактами."}
     if role in {Role.COMMANDER, Role.BUILD}:
         result["work_order"] = {
             "order_id": "order-1",
@@ -1874,8 +1874,8 @@ def _role_examples(role: Role) -> dict[str, Any]:
             }],
         }
         if role is Role.COMMANDER:
-            result["work_order"]["issuer"] = "build (only the build seat may write this file)"
-            result["work_order"] = {"written_by": "build", "schema": "See the build seat examples; commander writes tasks only."}
+            result["work_order"]["issuer"] = "build (этот файл может писать только строительная роль)"
+            result["work_order"] = {"written_by": "build", "schema": "Смотрите примеры строительной роли; главнокомандующий пишет только задачи."}
     if role is not Role.COMMANDER:
         result["production"] = {
             "production_id": "production-1",

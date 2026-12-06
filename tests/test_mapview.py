@@ -111,8 +111,8 @@ class MapViewTests(unittest.TestCase):
         grid = uniform_map(4, 3)
         grid.set_cell(GridPoint(3, 2), Cell())
         view = MapView(grid)
-        view.bind_alias("东桥", GridPoint(2, 1))
-        view.bind_alias(PlaceAlias("厂区", GridArea(0, 0, 1, 1)))
+        view.bind_alias("Восточный мост", GridPoint(2, 1))
+        view.bind_alias(PlaceAlias("Заводской район", GridArea(0, 0, 1, 1)))
 
         places = json.loads(view.exact_place_list())
         self.assertEqual(places[0]["cell"], [2, 1])

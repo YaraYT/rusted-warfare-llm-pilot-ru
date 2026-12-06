@@ -112,7 +112,7 @@ class Inbox:
             task_id,
             game_s,
             valid_until_s,
-            f"action: {action}\nresult: {result}",
+            f"действие: {action}\nрезультат: {result}",
             urgency,
             location,
         )

@@ -25,10 +25,10 @@ class DebugPanel:
                     self._send(200, json.dumps(summary(), ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
                     return
                 if self.path == "/":
-                    body = b"<!doctype html><meta charset='utf-8'><title>RTS debug</title><main><h1>Rebuilt RTS debug</h1><p>Internal verification only.</p><pre id='state'>loading</pre><script>async function refresh(){const r=await fetch('/api/summary');document.getElementById('state').textContent=JSON.stringify(await r.json(),null,2)}refresh();setInterval(refresh,2000)</script></main>"
+                    body = "<!doctype html><meta charset='utf-8'><title>Отладка RTS</title><main><h1>Отладка восстановленной RTS</h1><p>Только для внутренней проверки.</p><pre id='state'>Загрузка…</pre><script>async function refresh(){const r=await fetch('/api/summary');document.getElementById('state').textContent=JSON.stringify(await r.json(),null,2)}refresh();setInterval(refresh,2000)</script></main>".encode("utf-8")
                     self._send(200, body, "text/html; charset=utf-8")
                     return
-                self._send(404, b"not found", "text/plain; charset=utf-8")
+                self._send(404, b"Not found", "text/plain; charset=utf-8")
 
             def _send(self, status: int, body: bytes, content_type: str) -> None:
                 self.send_response(status)

@@ -144,7 +144,7 @@ class CommanderSummaryTests(unittest.TestCase):
             [item.message_id for item in summaries], ["air-joint-1", "land-joint-2"],
         )
         self.assertEqual({item.sender for item in summaries}, {Role.LAND, Role.AIR})
-        self.assertIn("result: done", summaries[1].text)
+        self.assertIn("результат: done", summaries[1].text)
 
     def test_summary_updates_merge_and_urgent_summary_waits_for_checkpoint(self):
         inbox = Inbox()
@@ -160,7 +160,7 @@ class CommanderSummaryTests(unittest.TestCase):
         self.assertEqual(inbox.read_action_summaries(3), [])
         summaries = inbox.read_action_summaries(3, urgent_checkpoint=True)
         self.assertEqual([item.message_id for item in summaries], ["build-summary-2"])
-        self.assertIn("result: done", summaries[0].text)
+        self.assertIn("результат: done", summaries[0].text)
         self.assertEqual(inbox.status("build-summary-1"), MessageStatus.MERGED)
 
 

@@ -159,9 +159,9 @@ class RuntimeTests(unittest.TestCase):
         return runtime
 
     def test_user_directive_is_visible_without_becoming_a_game_action(self):
-        runtime = self.runtime(directive="自主选择造厂和升级")
+        runtime = self.runtime(directive="Самостоятельно выбери постройку заводов и улучшения")
         runtime.tick(observation(own=[]))
-        self.assertEqual(runtime.role_input(Role.BUILD)["user_directive"], "自主选择造厂和升级")
+        self.assertEqual(runtime.role_input(Role.BUILD)["user_directive"], "Самостоятельно выбери постройку заводов и улучшения")
         self.assertEqual(runtime.tasks.tasks, {})
         self.assertEqual(runtime.transport.commands, [])
 
@@ -314,39 +314,39 @@ class RuntimeTests(unittest.TestCase):
         runtime = self.runtime()
         permissions = {
             Role.COMMANDER: "`tasks/*.json`",
-            Role.BUILD: "`tasks/*.json`、`work_orders/*.json`、`production/*.json`",
-            Role.LAND: "`tasks/*.json`、`production/*.json`",
-            Role.AIR: "`tasks/*.json`、`production/*.json`",
-            Role.NAVY: "`tasks/*.json`、`production/*.json`",
+            Role.BUILD: "`tasks/*.json`, `work_orders/*.json`, `production/*.json`",
+            Role.LAND: "`tasks/*.json`, `production/*.json`",
+            Role.AIR: "`tasks/*.json`, `production/*.json`",
+            Role.NAVY: "`tasks/*.json`, `production/*.json`",
         }
         required_rules = (
-            "每轮只依据本轮 prompt 的 `facts`、`inbox`、`tasks`、`journal`、`roster`、`examples`",
-            "禁止搜索或读取旧运行、设计文档、源码或其他角色目录",
-            "没有任务不得产生游戏动作",
-            "回复不充当任务或工单",
-            "所有游戏时间及 `base_seq`、`map_version` 等版本信息均取当前 `facts`",
-            "目标格子坐标和可观察的成功标准",
-            "修改同名 `task_id` 时必须将 `revision` 加 1",
-            "不要为等待中的任务编造",
-            "示例值不是事实",
-            "`accepted` 只表示接受，不等于完成",
-            "查看 `feedback`",
+            "Каждый раунд опирайтесь только на `facts`, `inbox`, `tasks`, `journal`, `roster`, `examples`",
+            "запрещено искать или читать старые запуски, проектные документы, исходный код или каталоги других ролей",
+            "Без задач нельзя производить игровые действия",
+            "сам ответ не является задачей или рабочим ордером",
+            "(`base_seq`, `map_version` и т.п.) берите только из текущих `facts`",
+            "координаты целевой клетки и наблюдаемые критерии успеха",
+            "при изменении задачи с тем же `task_id` увеличивайте `revision` на 1",
+            "Не выдумывайте файлы исполнения `work_orders` или `production` для задач в ожидании",
+            "примерные значения — не факты",
+            "`accepted` означает лишь принятие, а не завершение",
+            "проверяйте `feedback`",
         )
         for role, allowed in permissions.items():
             with self.subTest(role=role.value):
                 path = runtime.role_paths[role].root / "AGENTS.md"
                 self.assertTrue(path.is_file())
                 text = path.read_text(encoding="utf-8")
-                self.assertIn(f"- 文件权限：只能写当前目录的 {allowed}。", text)
+                self.assertIn(f"- Права на файлы: писать можно только {allowed} в текущем каталоге.", text)
                 for rule in required_rules:
                     self.assertIn(rule, text)
-                self.assertIn("至少预留 300 游戏秒", text)
+                self.assertIn("не менее 300 игровых секунд", text)
                 example = runtime.role_input(role)["examples"]["task"]
                 self.assertGreaterEqual(example["due_game_s"] - example["created_game_s"], 300)
                 if role is Role.COMMANDER:
-                    self.assertNotIn("自主创建或修改任务", text)
+                    self.assertNotIn("самостоятельно создавать или изменять задачи", text)
                 else:
-                    self.assertIn("可在上述权限内自主创建或修改任务", text)
+                    self.assertIn("можете самостоятельно создавать или изменять задачи", text)
                     self.assertIn("production", runtime.role_input(role)["examples"])
 
     def test_short_slow_layer_windows_are_rejected_before_execution(self):
@@ -466,8 +466,8 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn("upgrade", text)
         for field in ("kind", "target_unit_id", "target", "footprint", "action", "building"):
             self.assertIn(f"`{field}`", text)
-        self.assertIn("施工队", text)
-        self.assertIn("不能新建、自动选择目标或挪动位置", text)
+        self.assertIn("строительная бригада, отвечающая за ордер", text)
+        self.assertIn("нельзя строить заново, выбирать цель автоматически или перемещать её", text)
 
     def test_model_files_to_real_construction_completion(self):
         runtime = self.build_runtime()

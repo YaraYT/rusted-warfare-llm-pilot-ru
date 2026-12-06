@@ -253,15 +253,15 @@ def _load_fast_key(root: Path, environment_name: str) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Rebuilt RTS controller")
-    parser.add_argument("--check", action="store_true", help="validate configuration without connecting")
-    parser.add_argument("--offline-demo", action="store_true", help="run the in-memory end-to-end demo")
+    parser = argparse.ArgumentParser(description="Контроллер восстановленной RTS")
+    parser.add_argument("--check", action="store_true", help="проверить настройки без подключения")
+    parser.add_argument("--offline-demo", action="store_true", help="запустить изолированную демонстрацию в памяти")
     parser.add_argument("--lock-port", type=int, default=41235)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=41234)
     parser.add_argument("--debug-port", type=int, default=8322)
-    parser.add_argument("--roles", help="comma-separated seats to start; defaults to config.toml")
-    parser.add_argument("--objective", default="", help="current human objective; models choose the implementation")
+    parser.add_argument("--roles", help="роли для запуска через запятую; по умолчанию используются роли из config.toml")
+    parser.add_argument("--objective", default="", help="текущая цель пользователя; способ её достижения выбирают модели")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     settings = load_settings(root / "config.toml")
@@ -269,7 +269,7 @@ def main() -> int:
         roles = tuple(Role(value.strip()) for value in args.roles.split(",") if value.strip())
         settings = replace(settings, roles=roles)
         if not roles or len(set(roles)) != len(roles):
-            parser.error("--roles must select distinct, non-empty seats")
+            parser.error("--roles must contain non-empty unique roles")
     with ControlLock(port=args.lock_port):
         if args.check:
             roles = ",".join(role.value for role in settings.roles)

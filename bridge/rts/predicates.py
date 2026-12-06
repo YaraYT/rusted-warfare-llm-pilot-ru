@@ -24,17 +24,17 @@ SUPPORTED_PREDICATES = frozenset({
 })
 
 PREDICATE_GUIDE = {
-    "arrived": "arrived(squad_id, x, y, optional_radius); the squad must be named in task squad_ids",
-    "built": "built(building_unit_id) or built(building_type, x, y); requires observed construction progress 1",
-    "unit_count_at_least": "unit_count_at_least(unit_type, absolute_count); counts current owned units",
+    "arrived": "arrived(squad_id, x, y, optional_radius); отряд должен быть назван в squad_ids задачи",
+    "built": "built(building_unit_id) или built(building_type, x, y); требуется наблюдаемый прогресс стройки 1",
+    "unit_count_at_least": "unit_count_at_least(unit_type, absolute_count); считает текущие собственные единицы",
     "squad_unit_count": "squad_unit_count(squad_id, unit_type, comparison, absolute_count)",
-    "visible_enemy": "visible_enemy(optional_type_or_area); current vision only, never treats unknown as safe",
-    "no_visible_enemy": "no_visible_enemy(optional_type_or_area); current vision only",
-    "squad_lost": "squad_lost(squad_id); requires earlier observed living membership",
-    "task_stalled": "task_stalled(timeout_game_seconds) or task_stalled(task_id, timeout_game_seconds)",
-    "work_order_observed_done": "work_order_observed_done(order_id); accepted is not completion",
+    "visible_enemy": "visible_enemy(optional_type_or_area); только текущая видимость, неизвестность никогда не считается безопасностью",
+    "no_visible_enemy": "no_visible_enemy(optional_type_or_area); только текущая видимость",
+    "squad_lost": "squad_lost(squad_id); требуется, чтобы отряд ранее наблюдался живым",
+    "task_stalled": "task_stalled(timeout_game_seconds) или task_stalled(task_id, timeout_game_seconds)",
+    "work_order_observed_done": "work_order_observed_done(order_id); accepted не означает завершения",
     "work_order_failed": "work_order_failed(order_id)",
-    "production_target_met": "production_target_met(production_id); checks the explicit squad composition",
+    "production_target_met": "production_target_met(production_id); проверяет явный состав отряда",
 }
 
 

@@ -1,1 +1,1 @@
-"""Rusted Warfare AI rebuilt control plane."""
+"""Перестроенная плоскость управления ИИ для Rusted Warfare."""
