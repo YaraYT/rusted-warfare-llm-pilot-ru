@@ -4,7 +4,6 @@ import json
 import os
 import sys
 import tempfile
-import tomllib
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -18,21 +17,23 @@ from bridge.rts.observations import Observation, ObservationStore, UnitObservati
 from bridge.rts.persistence import atomic_write_json
 from bridge.rts.roster import Roster
 from bridge.rts.runtime import RTSRuntime
-from bridge.rts.seats import SEAT_CONFIGS, SLOW_ROLES, SeatReply
+from bridge.rts.seats.protocol import SLOW_ROLES, SeatReply
 from bridge.rts.settings import load_settings
+from bridge.rts.bootstrap import ensure_config, load_secrets_into_environment
+from bridge.rts.game_launcher import configured_game_directory, ensure_game_agent
 from bridge.rts.single_instance import ControlLock
 
 
 class _OfflineSeat:
     def __init__(self, role):
-        self.config = SEAT_CONFIGS[role]
+        self.role = role
         self.session_id = None
         self.started = False
         self.closed = False
 
     def start(self, timeout_s=None):
         self.started = True
-        self.session_id = f"offline-{self.config.role.value}"
+        self.session_id = f"offline-{self.role.value}"
         return self.session_id
 
     def prompt(self, text, timeout_s=None):
@@ -237,20 +238,6 @@ def run_offline_demo():
             runtime.close()
 
 
-def _load_fast_key(root: Path, environment_name: str) -> None:
-    if os.environ.get(environment_name):
-        return
-    path = root / "secret.toml"
-    if not path.is_file():
-        return
-    with path.open("rb") as handle:
-        secrets = tomllib.load(handle)
-    key = secrets.get("fast", {}).get("api_key")
-    if key is not None and (not isinstance(key, str) or not key):
-        raise ValueError("secret.toml fast.api_key must be a non-empty string")
-    if key:
-        os.environ[environment_name] = key
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Контроллер восстановленной RTS")
@@ -262,8 +249,10 @@ def main() -> int:
     parser.add_argument("--debug-port", type=int, default=8322)
     parser.add_argument("--roles", help="роли для запуска через запятую; по умолчанию используются роли из config.toml")
     parser.add_argument("--objective", default="", help="текущая цель пользователя; способ её достижения выбирают модели")
+    parser.add_argument("--no-launch-game", action="store_true", help="не запускать игру автоматически; подключиться к уже работающему агенту")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
+    ensure_config(root)
     settings = load_settings(root / "config.toml")
     if args.roles is not None:
         roles = tuple(Role(value.strip()) for value in args.roles.split(",") if value.strip())
@@ -278,7 +267,15 @@ def main() -> int:
         if args.offline_demo:
             print(json.dumps(run_offline_demo(), ensure_ascii=False, indent=2, sort_keys=True))
             return 0
-        _load_fast_key(root, settings.fast_key_env)
+        load_secrets_into_environment(root)
+        if not args.no_launch_game:
+            ensure_game_agent(
+                root,
+                configured_directory=configured_game_directory(root / "config.toml"),
+                allow_multiplayer=settings.allow_multiplayer,
+                host=args.host,
+                port=args.port,
+            )
         runtime = RTSRuntime.create_real(
             settings,
             host=args.host,

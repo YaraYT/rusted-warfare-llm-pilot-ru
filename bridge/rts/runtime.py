@@ -7,6 +7,7 @@ import queue
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -26,19 +27,23 @@ from .contracts import (
 from .authority import task_delegations
 from .debug_panel import DebugPanel
 from .executor import CommandExecutor, Transport
-from .fast import FastDecision, FastLayer, FastOption, FastRequest, FastReport, SiliconFlowTransport
+from .fast import FastDecision, FastLayer, FastOption, FastRequest, FastReport, OpenAICompatibleTransport
 from .fast_async import AsyncFastRunner
 from .game_link import GameLink
 from .inbox import Inbox
 from .journal import ActionEvent, ActionJournal
 from .metrics import DecisionAttempt, LatencyTracker
+from .map_image import render_map_image
+from .model_journal import ModelEventJournal
+from .model_rotation import normalize_models
 from .observations import Observation, ObservationStore, UnitObservation, local_terrain, strategic_terrain
 from .persistence import append_jsonl, atomic_write_json
 from .predicates import PREDICATE_GUIDE, SUPPORTED_PREDICATES, PredicateEvaluator
 from .production import ProductionManager, ProductionResult, ReconcileReport
 from .roster import Assignment, Roster
-from .seats.acp import ACPSeat, SeatReply, SubprocessACPTransport
-from .seats.config import SEAT_CONFIGS, SLOW_ROLES
+from .seats.protocol import SeatReply, SLOW_ROLES
+from .seats.openai import OpenAICompatibleSeat, OpenAISeatConfig
+from .request_throttle import RequestThrottle
 from .tasks import TaskError, TaskLoadReport, TaskManager, TaskTickReport
 from .work_orders import WorkOrderManager, WorkOrderResult
 
@@ -76,6 +81,8 @@ class SeatRequest:
     base_seq: int
     game_s: int
     valid_until_s: int
+    image_data_url: str | None = None
+    image_metadata: Mapping[str, Any] | None = None
 
 
 @dataclass(slots=True)
@@ -90,6 +97,7 @@ class SeatStatus:
     failed: int = 0
     last_error: str | None = None
     last_reply: str = ""
+    restart_pending: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -103,6 +111,7 @@ class SeatStatus:
             "failed": self.failed,
             "last_error": self.last_error,
             "last_reply": self.last_reply,
+            "restart_pending": self.restart_pending,
         }
 
 
@@ -115,6 +124,7 @@ class _SeatLane:
     generation: int = 0
     pending_generation: int = 0
     stop: bool = False
+    restart_requested: bool = False
     thread: threading.Thread | None = None
 
 
@@ -155,9 +165,12 @@ class SeatFanout:
         game_clock: Callable[[], int | None],
         latency: LatencyTracker,
         *,
-        on_reply: Callable[[Role, str], Any] | None = None,
+        on_reply: Callable[[Role, SeatReply], Any] | None = None,
         cadence_s: float = 30.0,
         prompt_timeout_s: float | None = None,
+        parallelism_enabled: bool = False,
+        max_parallel_requests: int = 1,
+        on_slot_available: Callable[[], Any] | None = None,
     ) -> None:
         if not seats or not set(seats) <= set(SLOW_ROLES):
             raise ValueError("fanout requires one or more selected independent slow seats")
@@ -175,7 +188,14 @@ class SeatFanout:
         self._on_reply = on_reply
         self._cadence_s = cadence_s
         self._prompt_timeout_s = prompt_timeout_s
+        if type(max_parallel_requests) is not int or not 1 <= max_parallel_requests <= 5:
+            raise ValueError("max_parallel_requests must be between 1 and 5")
+        self._parallelism_enabled = bool(parallelism_enabled)
+        self._max_parallel_requests = max_parallel_requests
+        self._on_slot_available = on_slot_available
+        self._schedule_lock = threading.RLock()
         self._started = False
+        self._enabled = True
 
     @property
     def roles(self) -> tuple[Role, ...]:
@@ -195,25 +215,83 @@ class SeatFanout:
             lane.thread.start()
         self.submit_all()
 
+    def set_enabled(self, enabled: bool) -> None:
+        if type(enabled) is not bool:
+            raise ValueError("AI enabled flag must be boolean")
+        with self._schedule_lock:
+            self._enabled = enabled
+            for lane in self._lanes.values():
+                with lane.condition:
+                    if not enabled:
+                        lane.generation += 1
+                        lane.pending = None
+                        lane.status.pending = False
+                    lane.condition.notify_all()
+        if enabled:
+            self.submit_all()
+
+    def restart(self) -> None:
+        """Restart model sessions in-place; the game link and match stay alive."""
+        with self._schedule_lock:
+            self._enabled = True
+            for lane in self._lanes.values():
+                with lane.condition:
+                    lane.generation += 1
+                    lane.pending = None
+                    lane.status.pending = False
+                    lane.restart_requested = True
+                    lane.status.started = False
+                    lane.status.session_id = None
+                    lane.status.restart_pending = True
+                    lane.condition.notify_all()
+
     def submit(self, role: Role) -> bool:
         lane = self._lanes[role]
-        request = self._request_provider(role)
-        if request is None:
-            return False
-        with lane.condition:
-            lane.generation += 1
-            lane.pending = request
-            lane.pending_generation = lane.generation
-            lane.status.pending = True
-            lane.condition.notify_all()
-        return True
+        with self._schedule_lock:
+            if not self._enabled:
+                return False
+            with lane.condition:
+                if lane.restart_requested or lane.status.in_flight or lane.status.pending:
+                    return False
+            if self._parallelism_enabled:
+                occupied = 0
+                for candidate in self._lanes.values():
+                    with candidate.condition:
+                        occupied += int(candidate.status.in_flight or candidate.status.pending)
+                if occupied >= self._max_parallel_requests:
+                    return False
+            request = self._request_provider(role)
+            if request is None:
+                return False
+            with lane.condition:
+                # Recheck after obtaining the request in case a worker changed state.
+                if lane.status.in_flight or lane.status.pending:
+                    return False
+                lane.generation += 1
+                lane.pending = request
+                lane.pending_generation = lane.generation
+                lane.status.pending = True
+                lane.condition.notify_all()
+            return True
 
     def submit_all(self) -> None:
-        for role in self._lanes:
+        for role in sorted(self._lanes, key=lambda item: (item is not Role.COMMANDER, item.value)):
             self.submit(role)
 
     def status(self) -> dict[str, Any]:
         return {role.value: self._snapshot(lane) for role, lane in self._lanes.items()}
+
+    def parallelism_status(self) -> dict[str, Any]:
+        occupied = 0
+        for lane in self._lanes.values():
+            with lane.condition:
+                occupied += int(lane.status.in_flight or lane.status.pending)
+        return {
+            "enabled": self._parallelism_enabled,
+            "limit": self._max_parallel_requests if self._parallelism_enabled else None,
+            "occupied": occupied,
+            "commander_priority": True,
+        }
 
     def close(self, timeout_s: float = 2.0) -> None:
         if not self._started:
@@ -223,7 +301,9 @@ class SeatFanout:
         for lane in self._lanes.values():
             with lane.condition:
                 lane.stop = True
+                lane.generation += 1
                 lane.pending = None
+                lane.restart_requested = False
                 lane.status.pending = False
                 lane.condition.notify_all()
         deadline = time.monotonic() + timeout_s
@@ -251,53 +331,132 @@ class SeatFanout:
                     lane.status.failed += 1
                     lane.status.last_error = f"{type(exc).__name__}: {exc}"
                     lane.condition.wait(timeout=min(self._cadence_s, 5.0))
+        self._notify_slot_available(lane)
         while True:
+            restart_now = False
             with lane.condition:
                 if lane.stop:
                     return
-                if lane.pending is None:
+                if lane.restart_requested:
+                    lane.restart_requested = False
+                    restart_now = True
+                elif not self._enabled:
+                    lane.condition.wait(timeout=self._cadence_s)
+                    continue
+                elif lane.pending is None:
                     lane.condition.wait(timeout=self._cadence_s)
                 if lane.stop:
                     return
-                request = lane.pending
+                if lane.restart_requested:
+                    lane.restart_requested = False
+                    restart_now = True
+                if not restart_now and not self._enabled:
+                    continue
+                request = None if restart_now else lane.pending
                 generation = lane.pending_generation
                 if request is not None:
                     lane.pending = None
                     lane.status.pending = False
                     lane.status.in_flight = True
+            if restart_now:
+                self._close_seat(lane)
+                try:
+                    session_id = lane.seat.start(timeout_s=self._prompt_timeout_s)
+                    with lane.condition:
+                        lane.status.started = True
+                        lane.status.session_id = session_id
+                        lane.status.restart_pending = False
+                        lane.status.last_error = None
+                except Exception as exc:
+                    with lane.condition:
+                        lane.status.started = False
+                        lane.status.session_id = None
+                        lane.status.restart_pending = True
+                        lane.status.failed += 1
+                        lane.status.last_error = f"{type(exc).__name__}: {exc}"
+                        lane.restart_requested = True
+                        lane.condition.wait(timeout=min(self._cadence_s, 5.0))
+                self._notify_slot_available(lane)
+                continue
             if request is None:
                 continue
             attempt = self._latency.start(request.role, request.base_seq, request.game_s)
             self._mark(attempt, "model_start", request.game_s)
             try:
-                reply = lane.seat.prompt(request.prompt, timeout_s=self._prompt_timeout_s)
+                prompt_with_context = getattr(lane.seat, "prompt_with_context", None)
+                if callable(prompt_with_context):
+                    reply = prompt_with_context(
+                        request.prompt,
+                        request_context={
+                            "match_id": request.match_id,
+                            "observation_seq": request.base_seq,
+                            "game_s": request.game_s,
+                            "valid_until_s": request.valid_until_s,
+                        },
+                        image_data_url=request.image_data_url,
+                        image_metadata=dict(request.image_metadata or {}),
+                        timeout_s=self._prompt_timeout_s,
+                    )
+                elif request.image_data_url and callable(getattr(lane.seat, "prompt_with_image", None)):
+                    reply = lane.seat.prompt_with_image(
+                        request.prompt,
+                        request.image_data_url,
+                        image_metadata=dict(request.image_metadata or {}),
+                        timeout_s=self._prompt_timeout_s,
+                    )
+                else:
+                    reply = lane.seat.prompt(request.prompt, timeout_s=self._prompt_timeout_s)
                 now = self._game_clock()
                 mark_time = max(request.game_s, now if now is not None else request.game_s)
                 self._mark(attempt, "model_end", mark_time)
                 with lane.condition:
                     lane.status.in_flight = False
+                    stale = not self._enabled or generation != lane.generation
+                    if stale:
+                        lane.status.discarded += 1
+                if stale:
+                    self._mark(attempt, "discarded", mark_time)
+                    self._notify_slot_available(lane)
+                    continue
                 if now is None or now > request.valid_until_s:
                     with lane.condition:
                         lane.status.discarded += 1
                     self._mark(attempt, "expired", mark_time)
+                    self._notify_slot_available(lane)
                     continue
                 if self._on_reply is not None:
-                    self._on_reply(request.role, reply.text)
+                    self._on_reply(request.role, reply)
                 with lane.condition:
                     lane.status.completed += 1
                     lane.status.last_reply = reply.text[-4000:]
                     lane.status.last_error = None
                 self._mark(attempt, "done", mark_time)
+                self._notify_slot_available(lane)
             except Exception as exc:
                 now = self._game_clock()
                 mark_time = max(request.game_s, now if now is not None else request.game_s)
                 with lane.condition:
                     lane.status.in_flight = False
-                    lane.status.failed += 1
-                    lane.status.last_error = f"{type(exc).__name__}: {exc}"
-                self._mark(attempt, "failed", mark_time)
-                with lane.condition:
-                    lane.condition.wait(timeout=min(self._cadence_s, 1.0))
+                    stale = not self._enabled or generation != lane.generation
+                    if stale:
+                        lane.status.discarded += 1
+                    else:
+                        lane.status.failed += 1
+                        lane.status.last_error = f"{type(exc).__name__}: {exc}"
+                self._mark(attempt, "discarded" if stale else "failed", mark_time)
+                self._notify_slot_available(lane)
+                if not stale:
+                    with lane.condition:
+                        lane.condition.wait(timeout=min(self._cadence_s, 1.0))
+
+    def _notify_slot_available(self, lane: _SeatLane) -> None:
+        if self._on_slot_available is None:
+            return
+        try:
+            self._on_slot_available()
+        except Exception as exc:
+            with lane.condition:
+                lane.status.last_error = f"scheduler callback: {type(exc).__name__}: {exc}"
 
     def _snapshot(self, lane: _SeatLane) -> dict[str, Any]:
         with lane.condition:
@@ -338,6 +497,9 @@ class RTSRuntime:
         seat_prompt_timeout_s: float | None = None,
         fast_horizon_s: int = 8,
         user_directive: str = "",
+        compatibility_modes: Mapping[str, bool] | None = None,
+        parallelism_enabled: bool = False,
+        max_parallel_requests: int = 1,
     ) -> None:
         if game_link is None and transport is None:
             raise ValueError("a game link or explicit command transport is required")
@@ -354,6 +516,9 @@ class RTSRuntime:
         self.fast = fast_layer or FastLayer()
         self.fast_enabled = fast_enabled
         self.user_directive = user_directive
+        self.compatibility_modes = {role.value: True for role in SLOW_ROLES}
+        if compatibility_modes is not None:
+            self.compatibility_modes.update({str(key): bool(value) for key, value in compatibility_modes.items()})
         if type(fast_horizon_s) is not int or fast_horizon_s < 1:
             raise ValueError("fast horizon must be a positive integer")
         self.fast_horizon_s = fast_horizon_s
@@ -362,6 +527,7 @@ class RTSRuntime:
         self._main_thread_id = threading.get_ident()
         self._receipt_queue: queue.Queue[Receipt] = queue.Queue()
         self._closed = False
+        self.ai_enabled = True
         self._stop = threading.Event()
         self._match_id: str | None = None
         self._initial_roster = roster
@@ -374,13 +540,21 @@ class RTSRuntime:
         self._fast_reports: dict[str, dict[str, Any]] = {}
         self._result_marks: dict[str, Any] = {}
         self._feedback_marks: set[tuple[str | None, str, str, int, str]] = set()
+        self._model_output_status: dict[str, dict[str, Any]] = {}
         self._file_fingerprints: dict[Path, str] = {}
         self._unknown_reported: set[tuple[str, Any, str]] = set()
         self._last_seat_signatures: dict[Role, str] = {}
         self._commit_ready: set[Role] = set()
         self.last_tick = TickReport()
-        self._roles = tuple(seats) if seats is not None else SLOW_ROLES
+        self._roles = tuple(sorted(seats, key=lambda item: (item is not Role.COMMANDER, item.value))) if seats is not None else SLOW_ROLES
         self.work_root = Path(work_root).resolve() if work_root is not None else None
+        self.model_events = ModelEventJournal(
+            self.work_root / "model-events.jsonl" if self.work_root is not None else None
+        )
+        self.journal.subscribe(self._publish_action_event)
+        self.map_image_enabled = False
+        self._map_image_cache_key: tuple[str, int, int] | None = None
+        self._map_image_cache: tuple[str | None, dict[str, Any] | None] = (None, None)
         self.role_paths: dict[Role, RolePaths] = {}
         if self.work_root is not None:
             self._prepare_role_files()
@@ -389,6 +563,10 @@ class RTSRuntime:
             self.game_link.on_receipt = self.enqueue_receipt
         self.fanout: SeatFanout | None = None
         if seats is not None:
+            for seat in seats.values():
+                set_event_callback = getattr(seat, "set_event_callback", None)
+                if callable(set_event_callback):
+                    set_event_callback(self.model_events.publish)
             self.fanout = SeatFanout(
                 seats,
                 self.seat_request,
@@ -397,6 +575,9 @@ class RTSRuntime:
                 on_reply=self._seat_reply,
                 cadence_s=seat_cadence_s,
                 prompt_timeout_s=seat_prompt_timeout_s,
+                parallelism_enabled=parallelism_enabled,
+                max_parallel_requests=max_parallel_requests,
+                on_slot_available=self._schedule_role_requests,
             )
         self.debug_panel = debug_panel or DebugPanel(self.summary)
 
@@ -421,20 +602,41 @@ class RTSRuntime:
         role_roots = {role: root / "roles" / role.value for role in settings.roles}
         for path in role_roots.values():
             path.mkdir(parents=True, exist_ok=True)
+        throttle = RequestThrottle(
+            delay_enabled=settings.artificial_delay_enabled,
+            delay_seconds=settings.artificial_delay_seconds,
+            rate_limit_enabled=settings.rate_limit_enabled,
+            requests_per_minute=settings.requests_per_minute,
+        )
         seats = {
-            role: ACPSeat(
-                SEAT_CONFIGS[role],
-                role_roots[role],
-                SubprocessACPTransport(role_roots[role]),
-                allow_force_abort=False,
+            role: OpenAICompatibleSeat(
+                OpenAISeatConfig(
+                    role=role,
+                    model=settings.models[role.value].model,
+                    base_url=settings.models[role.value].base_url,
+                    api_key_env=settings.models[role.value].api_key_env,
+                    effort=settings.models[role.value].effort,
+                    compatibility_mode=(settings.compatibility_modes or {}).get(role.value, True),
+                    fallback_models=settings.models[role.value].fallback_models,
+                ),
+                str(role_roots[role]),
+                throttle=throttle,
             )
             for role in settings.roles
         }
-        link = GameLink(host, port, domain_overrides=domain_overrides)
-        base_url = settings.fast_base_url.rstrip("/")
-        if not base_url.endswith("/chat/completions"):
-            base_url += "/chat/completions"
-        fast = FastLayer(SiliconFlowTransport(base_url), model_id=settings.fast_model)
+        link = GameLink(
+            host, port, domain_overrides=domain_overrides,
+            allow_multiplayer=settings.allow_multiplayer,
+        )
+        fast = FastLayer(
+            OpenAICompatibleTransport(
+                settings.fast_base_url,
+                api_key_env=settings.fast_key_env,
+                throttle=throttle,
+                model_ids=(settings.fast_model, *settings.fast_fallback_models),
+            ),
+            model_id=settings.fast_model,
+        )
         runtime = cls(
             link,
             seats=seats,
@@ -442,8 +644,16 @@ class RTSRuntime:
             work_root=root,
             fast_enabled=settings.fast_enabled,
             user_directive=user_directive,
+            compatibility_modes=settings.compatibility_modes,
+            parallelism_enabled=settings.parallelism_enabled,
+            max_parallel_requests=settings.max_parallel_requests,
         )
-        runtime.debug_panel = DebugPanel(runtime.summary, port=debug_port)
+        runtime.debug_panel = DebugPanel(
+            runtime.summary,
+            port=debug_port,
+            events=runtime.model_events.recent,
+            control=runtime.handle_debug_control,
+        )
         return runtime
 
     def _build_execution_state(self) -> None:
@@ -547,50 +757,63 @@ class RTSRuntime:
                 self._commit_ready.clear()
             reconcile = self.production.reconcile(current)
             self._report_unknown_domains(reconcile)
-            file_errors = self._scan_role_files()
-            reconciled_again = self.production.reconcile(current)
-            reconcile = _merge_reconcile(reconcile, reconciled_again)
-            self._report_unknown_domains(reconciled_again)
-            administrative, administrative_errors = self._ensure_administrative_squads(current)
-            reconcile = _merge_reconcile(reconcile, ReconcileReport(assigned=administrative))
-            self.predicates.begin_tick(current)
-            self._observe_running_work_orders(current)
-            task_report = self.tasks.tick(
-                current,
-                current.game_s,
-                self.predicates.evaluate,
-                on_start=self._task_started,
-            )
-            for task in self.tasks.tasks.values():
-                if task.status is TaskStatus.RUNNING:
-                    self.production.activate_task(task.task_id)
-            self.predicates.begin_tick(current)
-            self._report_task_changes(task_report.changed)
-            for delegation in task_delegations(current, self.tasks, self.roster, self.production):
-                self.execute(delegation)
-            for delegation in self._upgrade_delegations(current):
-                self.execute(delegation)
-            self._drain_fast_decisions()
-            work_results = self._drive_work_orders(current)
-            production_results = self._drive_production(current)
-            self._submit_fast_requests(current)
-            self.predicates.begin_tick(current)
+            file_errors: tuple[str, ...] = ()
+            administrative_errors: list[str] = []
+            task_report = TaskTickReport()
+            work_results: tuple[WorkOrderResult, ...] = ()
+            production_results: tuple[ProductionResult, ...] = ()
+            if self.ai_enabled:
+                file_errors = self._scan_role_files()
+                reconciled_again = self.production.reconcile(current)
+                reconcile = _merge_reconcile(reconcile, reconciled_again)
+                self._report_unknown_domains(reconciled_again)
+                administrative, administrative_errors = self._ensure_administrative_squads(current)
+                reconcile = _merge_reconcile(reconcile, ReconcileReport(assigned=administrative))
+                self.predicates.begin_tick(current)
+                self._observe_running_work_orders(current)
+                task_report = self.tasks.tick(
+                    current,
+                    current.game_s,
+                    self.predicates.evaluate,
+                    on_start=self._task_started,
+                )
+                for task in self.tasks.tasks.values():
+                    if task.status is TaskStatus.RUNNING:
+                        self.production.activate_task(task.task_id)
+                self.predicates.begin_tick(current)
+                self._report_task_changes(task_report.changed)
+                for delegation in task_delegations(current, self.tasks, self.roster, self.production):
+                    self.execute(delegation)
+                for delegation in self._upgrade_delegations(current):
+                    self.execute(delegation)
+                self._drain_fast_decisions()
+                work_results = self._drive_work_orders(current)
+                production_results = self._drive_production(current)
+                self._submit_fast_requests(current)
+                self.predicates.begin_tick(current)
+                errors = list(file_errors) + list(administrative_errors)
+                errors.extend(str(error) for error in task_report.errors)
+                for error in task_report.errors:
+                    task = self.tasks.get(error.task_id or "")
+                    if task is not None:
+                        if task.task_id in self._admin_missing_tasks and "unknown squad" in str(error):
+                            continue
+                        self._feedback(task.assignee, error.source, False, str(error), task.task_id)
+                if self.fanout is not None:
+                    for role in sorted(self._roles, key=lambda item: (item is not Role.COMMANDER, item.value)):
+                        if not self._role_has_presence(role, current):
+                            continue
+                        signature = self._seat_signature(role)
+                        if self._last_seat_signatures.get(role) != signature:
+                            if self.fanout.submit(role):
+                                self._last_seat_signatures[role] = signature
+            else:
+                # Continue observing the game and receipts, but do not load model files,
+                # issue new game commands, progress AI work orders or start model calls.
+                self._drain_fast_decisions()
+                errors = []
             receipts += self._drain_receipts()
             self._journal_executor_receipts()
-            errors = list(file_errors) + list(administrative_errors)
-            errors.extend(str(error) for error in task_report.errors)
-            for error in task_report.errors:
-                task = self.tasks.get(error.task_id or "")
-                if task is not None:
-                    if task.task_id in self._admin_missing_tasks and "unknown squad" in str(error):
-                        continue
-                    self._feedback(task.assignee, error.source, False, str(error), task.task_id)
-            if self.fanout is not None:
-                for role in self._roles:
-                    signature = self._seat_signature(role)
-                    if self._last_seat_signatures.get(role) != signature:
-                        if self.fanout.submit(role):
-                            self._last_seat_signatures[role] = signature
             self.last_tick = TickReport(
                 current.match_id,
                 current.game_s,
@@ -608,6 +831,13 @@ class RTSRuntime:
         self._require_main_thread()
         with self._state_lock:
             current = self.observations.latest
+            if not self.ai_enabled:
+                return Receipt(
+                    command.request_id,
+                    ReceiptStage.FAILED,
+                    current.game_s if current is not None else command.created_game_s,
+                    detail={"error": "ai_disabled", "message": "ИИ приостановлен; новые игровые команды запрещены."},
+                )
             if current is None:
                 return Receipt(
                     command.request_id,
@@ -651,6 +881,8 @@ class RTSRuntime:
     ) -> FastExecution:
         self._require_main_thread()
         with self._state_lock:
+            if not self.ai_enabled:
+                raise RuntimeError("AI is disabled")
             if not self.fast_enabled:
                 raise RuntimeError("fast layer is disabled")
             current = self.observations.latest
@@ -689,7 +921,7 @@ class RTSRuntime:
             return FastExecution(decision, receipt)
 
     def _submit_fast_requests(self, current: Observation) -> None:
-        if not self.fast_enabled:
+        if not self.ai_enabled or not self.fast_enabled:
             return
         alive = {unit.unit_id for unit in current.own if unit.hp > 0}
         arrival_predicates = {"arrived", "at_point", "squad_arrived", "all_arrived"}
@@ -754,6 +986,13 @@ class RTSRuntime:
 
     def _drain_fast_decisions(self) -> None:
         for result in self._fast_runner.drain():
+            if not self.ai_enabled:
+                self._fast_pending.pop(result.request.squad_id, None)
+                self._fast_reports[result.request.squad_id] = {
+                    "outcome": "discarded_ai_disabled",
+                    "game_s": result.request.game_s,
+                }
+                continue
             squad_id = result.request.squad_id
             decision = result.decision
             if decision is None:
@@ -777,7 +1016,7 @@ class RTSRuntime:
             self._apply_fast_decision(pending, result.decision)
 
     def _apply_fast_decision(self, pending: _FastPending, decision: FastDecision) -> None:
-        if decision.outcome != "selected" or decision.option_id != "MOVE":
+        if not self.ai_enabled or decision.outcome != "selected" or decision.option_id != "MOVE":
             return
         selected = decision.command
         current = self.observations.latest
@@ -955,7 +1194,40 @@ class RTSRuntime:
             current = self.observations.latest
             if current is None or self.game_link is not None and self.game_link.menu_background:
                 return None
-            prompt = json.dumps(self.role_input(role), ensure_ascii=False, separators=(",", ":"))
+            if not self._role_has_presence(role, current):
+                return None
+            input_value = self.role_input(role)
+            image_data_url: str | None = None
+            image_metadata: dict[str, Any] | None = None
+            if self.map_image_enabled and self.game_link is not None:
+                map_data = self.game_link.map_data
+                cache_key = (current.match_id, current.seq, current.map_version)
+                if cache_key != self._map_image_cache_key:
+                    self._map_image_cache = render_map_image(map_data, current)
+                    self._map_image_cache_key = cache_key
+                image_data_url, image_metadata = self._map_image_cache
+                if image_data_url and image_metadata:
+                    input_value["visual_map"] = {
+                        "attached": True,
+                        "metadata": image_metadata,
+                        "instructions": (
+                            "Это изображение построено из того же снимка, что и текущие facts. "
+                            "Север/верх изображения соответствует меньшему y, x растёт вправо. "
+                            "Цвета: зелёный — своя сторона, голубой — союзники, красный — только обнаруженные противники, "
+                            "жёлтый — ресурс. Рельеф: . земля, ~ вода, = мост, L лава, ^ скалы, # крупные скалы, пробел — неизвестно. "
+                            "Не выводите местоположение скрытых юнитов из пустых клеток."
+                        ),
+                    }
+                else:
+                    self.model_events.publish({
+                        "phase": "image_unavailable",
+                        "role": role.value,
+                        "model": self._role_model_id(role),
+                        "match_id": current.match_id,
+                        "seq": current.seq,
+                        "reason": "Нет согласованного снимка карты и наблюдения для изображения",
+                    })
+            prompt = json.dumps(input_value, ensure_ascii=False, separators=(",", ":"))
             return SeatRequest(
                 role,
                 prompt,
@@ -963,7 +1235,221 @@ class RTSRuntime:
                 current.seq,
                 current.game_s,
                 current.game_s + 300,
+                image_data_url=image_data_url,
+                image_metadata=image_metadata,
             )
+
+    def _publish_action_event(self, event: ActionEvent) -> None:
+        """Expose deterministic execution events beside provider events without conflating them."""
+        stage = None
+        if event.kind == "receipt" and ": " in event.text:
+            stage = event.text.rsplit(": ", 1)[-1]
+        self.model_events.publish({
+            "phase": "game_action",
+            "role": event.actor.value,
+            "model": "Исполнительный слой",
+            "source_event_id": event.event_id,
+            "event_kind": event.kind,
+            "state": stage or event.kind,
+            "match_id": event.match_id,
+            "seq": event.seq,
+            "game_s": event.game_s,
+            "task_id": event.task_id,
+            "text": event.text,
+            "location": event.location.as_list() if event.location else None,
+            "squad_ids": list(event.squad_ids),
+            "detail": event.detail,
+        })
+
+    def _role_model_id(self, role: Role) -> str | None:
+        if self.fanout is None:
+            return None
+        lane = self.fanout._lanes.get(role)
+        config = getattr(lane.seat, "config", None) if lane is not None else None
+        model = getattr(config, "model", None)
+        return model if isinstance(model, str) else None
+
+    def set_map_image_enabled(self, enabled: object) -> dict[str, Any]:
+        if type(enabled) is not bool:
+            raise ValueError("map_image_enabled должен быть логическим значением")
+        with self._state_lock:
+            self.map_image_enabled = enabled
+            if not enabled:
+                self._map_image_cache_key = None
+                self._map_image_cache = (None, None)
+            current = self.observations.latest
+            return {
+                "accepted": True,
+                "applied": True,
+                "map_image_enabled": self.map_image_enabled,
+                "match_id": current.match_id if current else None,
+                "seq": current.seq if current else None,
+            }
+
+    def _mark_pending_model_files_as_seen(self) -> None:
+        """Prevent stale, not-yet-consumed model files from becoming actions after resume."""
+        for paths in self.role_paths.values():
+            for directory in (paths.tasks, paths.work_orders, paths.production):
+                try:
+                    candidates = tuple(directory.glob("*.json"))
+                except OSError:
+                    continue
+                for path in candidates:
+                    try:
+                        self._file_fingerprints[path] = hashlib.sha256(path.read_bytes()).hexdigest()
+                    except OSError:
+                        continue
+        self._commit_ready.clear()
+
+    def update_model_rotation(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Apply model IDs to live transports without changing any API key or URL."""
+        if not isinstance(payload, Mapping):
+            raise ValueError("model rotation payload должен быть объектом")
+        role_models = payload.get("models", {})
+        fast_model = payload.get("fast")
+        if not isinstance(role_models, Mapping):
+            raise ValueError("models должен быть объектом role -> model config")
+        applied: dict[str, list[str]] = {}
+        errors: dict[str, str] = {}
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("runtime is closed")
+            lanes = self.fanout._lanes if self.fanout is not None else {}
+            for role_name, config in role_models.items():
+                if not isinstance(role_name, str) or not isinstance(config, Mapping):
+                    raise ValueError("Некорректная запись модели роли")
+                lane = lanes.get(Role(role_name)) if role_name in {role.value for role in SLOW_ROLES} else None
+                if lane is None:
+                    continue
+                setter = getattr(lane.seat, "set_model_candidates", None)
+                if not callable(setter):
+                    errors[role_name] = "Модельная роль не поддерживает горячее обновление списка моделей"
+                    continue
+                primary = config.get("model")
+                fallbacks = config.get("fallback_models", [])
+                if not isinstance(primary, str) or not isinstance(fallbacks, (list, tuple)) or any(not isinstance(item, str) for item in fallbacks):
+                    raise ValueError(f"Некорректный список моделей для роли {role_name}")
+                candidates = normalize_models(primary, fallbacks)
+                setter(candidates)
+                applied[role_name] = list(candidates)
+            if fast_model is not None:
+                if not isinstance(fast_model, Mapping):
+                    raise ValueError("fast должен быть объектом конфигурации модели")
+                primary = fast_model.get("model")
+                fallbacks = fast_model.get("fallback_models", [])
+                if not isinstance(primary, str) or not isinstance(fallbacks, (list, tuple)) or any(not isinstance(item, str) for item in fallbacks):
+                    raise ValueError("Некорректный список моделей быстрого слоя")
+                candidates = normalize_models(primary, fallbacks)
+                setter = getattr(self.fast, "set_model_candidates", None)
+                if callable(setter):
+                    setter(candidates)
+                    applied["fast"] = list(candidates)
+                else:
+                    errors["fast"] = "Быстрый слой не поддерживает горячее обновление списка моделей"
+        return {
+            "accepted": True,
+            "applied": not errors,
+            "models": applied,
+            "errors": errors,
+            "key_rotation": False,
+            "message": "Списки моделей обновлены. Для всех моделей используется прежний API-ключ и прежний Base URL.",
+        }
+
+    def set_ai_enabled(self, enabled: object) -> dict[str, Any]:
+        if type(enabled) is not bool:
+            raise ValueError("ai_enabled должен быть логическим значением")
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("runtime is closed")
+            if self.fanout is None:
+                raise RuntimeError("Модельные роли не настроены в runtime")
+            if self.ai_enabled == enabled:
+                return {"accepted": True, "applied": True, "ai_enabled": self.ai_enabled, "message": "Состояние ИИ уже соответствует запросу."}
+            if not enabled:
+                self._mark_pending_model_files_as_seen()
+                self._fast_pending.clear()
+                self.ai_enabled = False
+                self.fanout.set_enabled(False)
+                return {
+                    "accepted": True,
+                    "applied": True,
+                    "ai_enabled": False,
+                    "in_flight_policy": "discard_on_completion",
+                    "message": "ИИ приостановлен. Игра и игровой агент продолжают работать; уже отправленные запросы будут отброшены по завершении.",
+                }
+            self.ai_enabled = True
+            self.fanout.set_enabled(True)
+            self._last_seat_signatures.clear()
+            self._schedule_role_requests()
+            return {
+                "accepted": True,
+                "applied": True,
+                "ai_enabled": True,
+                "message": "ИИ включён. Модельные роли продолжат работу с актуального игрового снимка.",
+            }
+
+    def restart_ai(self) -> dict[str, Any]:
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("runtime is closed")
+            if self.fanout is None:
+                raise RuntimeError("Модельные роли не настроены в runtime")
+            self._mark_pending_model_files_as_seen()
+            self._fast_pending.clear()
+            self._fast_runner.reset()
+            self.ai_enabled = True
+            self._last_seat_signatures.clear()
+            self.fanout.restart()
+            return {
+                "accepted": True,
+                "applied": True,
+                "ai_enabled": True,
+                "restart": "pending",
+                "game_link_preserved": True,
+                "match_id": self.observations.latest.match_id if self.observations.latest else None,
+                "message": "Перезапуск ИИ запущен. Игровое соединение и текущий матч не перезапускаются; активные запросы завершатся без применения, роли создадут новые сессии.",
+            }
+
+    def handle_debug_control(self, control: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if control == "map-image":
+            return self.set_map_image_enabled(payload.get("enabled"))
+        if control == "ai-enabled":
+            return self.set_ai_enabled(payload.get("enabled"))
+        if control == "model-rotation":
+            return self.update_model_rotation(payload)
+        if control == "ai-restart":
+            return self.restart_ai()
+        raise ValueError("Неизвестная операция управления runtime")
+
+    def _schedule_role_requests(self) -> None:
+        if self.fanout is None or self._closed or not self.ai_enabled:
+            return
+        with self._state_lock:
+            current = self.observations.latest
+            if current is None or self.game_link is not None and self.game_link.menu_background:
+                return
+            for role in sorted(self._roles, key=lambda item: (item is not Role.COMMANDER, item.value)):
+                if not self._role_has_presence(role, current):
+                    continue
+                signature = self._seat_signature(role)
+                if self._last_seat_signatures.get(role) != signature:
+                    if self.fanout.submit(role):
+                        self._last_seat_signatures[role] = signature
+
+    @staticmethod
+    def _role_has_presence(role: Role, current: Observation) -> bool:
+        if role not in {Role.AIR, Role.NAVY}:
+            return True
+        return any(unit.domain == role.value for unit in current.own)
+
+    def _inactive_roles(self, current: Observation | None) -> dict[str, str]:
+        if current is None:
+            return {}
+        return {
+            role.value: f"Нет собственных подразделений домена {role.value}; запрос пропущен"
+            for role in (Role.AIR, Role.NAVY)
+            if role in self._roles and not self._role_has_presence(role, current)
+        }
 
     def role_input(self, role: Role) -> dict[str, Any]:
         if role not in SLOW_ROLES:
@@ -990,6 +1476,21 @@ class RTSRuntime:
         paths = self.role_paths.get(role)
         result = {
             "role": role.value,
+            "output_contract": {
+                "format": "json_files" if self.compatibility_modes.get(role.value, True) else "tool_calls",
+                "instruction": (
+                    "Верните один JSON-объект с files и summary; не используйте Markdown."
+                    if self.compatibility_modes.get(role.value, True)
+                    else "Создавайте игровые файлы вызовами инструмента write_json_file; не имитируйте запись текстом."
+                ),
+                "allowed_paths": {
+                    Role.COMMANDER: ["tasks/*.json"],
+                    Role.BUILD: ["tasks/*.json", "work_orders/*.json", "production/*.json"],
+                    Role.LAND: ["tasks/*.json", "production/*.json"],
+                    Role.AIR: ["tasks/*.json", "production/*.json"],
+                    Role.NAVY: ["tasks/*.json", "production/*.json"],
+                }[role],
+            },
             "facts": observation,
             "inbox": [_message_view(message) for message in messages],
             "tasks": tasks,
@@ -1043,6 +1544,19 @@ class RTSRuntime:
             "current_command": _command_view(current_command) if current_command is not None else None,
         }
 
+    def _model_rotation_summary(self) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        if self.fanout is not None:
+            for role, lane in self.fanout._lanes.items():
+                getter = getattr(lane.seat, "model_rotation_status", None)
+                if callable(getter):
+                    result[role.value] = getter()
+        fast_transport = getattr(self.fast, "transport", None)
+        getter = getattr(fast_transport, "model_rotation_status", None)
+        if callable(getter):
+            result["fast"] = getter()
+        return result
+
     def summary(self) -> dict[str, Any]:
         with self._state_lock:
             current = self.observations.latest
@@ -1083,11 +1597,31 @@ class RTSRuntime:
                 },
                 "unknown_domains": [unit.summary() for unit in current.own if unit.domain == "unknown"] if current else [],
                 "seats": self.fanout.status() if self.fanout is not None else {},
+                "ai_enabled": self.ai_enabled,
+                "model_rotation": self._model_rotation_summary(),
+                "parallelism": self.fanout.parallelism_status() if self.fanout is not None else {},
+                "inactive_roles": self._inactive_roles(current),
+                "model_outputs": {role: dict(status) for role, status in self._model_output_status.items()},
                 "fast_enabled": self.fast_enabled,
                 "fast": dict(self._fast_runner.status(), reports=self._fast_reports),
                 "executor_errors": list(self.executor.errors),
+                "game_connected": self.game_link.connected if self.game_link is not None else False,
+                "multiplayer_allowed": self.game_link.multiplayer_allowed if self.game_link is not None else None,
+                "map_image_enabled": self.map_image_enabled,
+                "model_event_count": len(self.model_events.recent(300)),
+                "control_target": {
+                    "current_team_id": (
+                        current.team_id if current is not None else
+                        self.game_link.control_context.get("team_id") if self.game_link is not None else None
+                    ),
+                    "binding": "local_player",
+                    "status": self.game_link.control_context.get("status", "waiting") if self.game_link is not None else "waiting",
+                    "role": self.game_link.control_context.get("role", "unknown") if self.game_link is not None else "unknown",
+                    "reason": self.game_link.control_context.get("message", "Ожидается подтверждение локального игрока игры.") if self.game_link is not None else "Ожидается подключение игрового агента.",
+                },
                 "game_link_errors": list(self.game_link.errors) if self.game_link is not None else [],
                 "map_path": self.game_link.map_data.get("path") if self.game_link is not None and self.game_link.map_data else None,
+                "map": _dashboard_map(self.game_link.map_data, current) if self.game_link is not None and current is not None else None,
                 "menu_background": self.game_link.menu_background if self.game_link is not None else False,
             }
 
@@ -1523,20 +2057,75 @@ class RTSRuntime:
             atomic_write_json(paths.examples, _role_examples(role))
             (paths.root / "AGENTS.md").write_text(_role_agents(role), encoding="utf-8")
 
-    def _seat_reply(self, role: Role, text: str) -> None:
+    def _seat_reply(self, role: Role, text: str | SeatReply) -> None:
         paths = self.role_paths.get(role)
         if paths is None:
             return
-        with self._state_lock:
-            self._commit_ready.add(role)
+        reply = text if isinstance(text, SeatReply) else None
+        reply_text = reply.text if reply is not None else str(text)
         reply_id = f"{time.time_ns()}-{uuid.uuid4().hex}.txt"
-        (paths.replies / reply_id).write_text(text, encoding="utf-8")
+        (paths.replies / reply_id).write_text(reply_text, encoding="utf-8")
+        written: list[str] = list(reply.written_files) if reply is not None else []
+        output_error: str | None = None
+        payload: dict[str, Any] = {"files": [], "summary": reply_text if reply is not None and reply.stop_reason == "tool_calls_completed" else ""}
+        try:
+            if reply is not None and reply.stop_reason == "tool_calls_completed":
+                pass  # Tool calls have already written validated JSON files in this role's workspace.
+            else:
+                payload = _decode_model_file_response(reply_text) if reply_text.strip() else {"files": []}
+            allowed = {
+                Role.COMMANDER: {"tasks"},
+                Role.BUILD: {"tasks", "work_orders", "production"},
+                Role.LAND: {"tasks", "production"},
+                Role.AIR: {"tasks", "production"},
+                Role.NAVY: {"tasks", "production"},
+            }[role]
+            files = payload.get("files")
+            if not isinstance(files, list):
+                raise ValueError("поле files должно быть массивом")
+            if len(files) > 30:
+                raise ValueError("за один ответ разрешено не более 30 файлов")
+            for item in files:
+                if not isinstance(item, dict) or set(item) != {"path", "content"}:
+                    raise ValueError("каждый элемент files должен содержать только path и content")
+                relative = item["path"]
+                if not isinstance(relative, str) or "\\" in relative:
+                    raise ValueError("путь файла должен быть относительным POSIX-путём")
+                parts = relative.split("/")
+                if len(parts) != 2 or parts[0] not in allowed or parts[1] in {"", ".", ".."} or not parts[1].endswith(".json"):
+                    raise ValueError(f"роль {role.value} не может записывать файл {relative!r}")
+                if not isinstance(item["content"], dict):
+                    raise ValueError(f"содержимое {relative} должно быть JSON-объектом")
+                directory = {"tasks": paths.tasks, "work_orders": paths.work_orders, "production": paths.production}[parts[0]]
+                target = directory / parts[1]
+                if target.is_symlink() or target.resolve().parent != directory.resolve():
+                    raise ValueError(f"запись по небезопасному пути запрещена: {relative!r}")
+                atomic_write_json(target, item["content"])
+                written.append(relative)
+            with self._state_lock:
+                self._commit_ready.add(role)
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            output_error = f"Ответ роли {role.value} не содержит исполнимого JSON-пакета: {exc}"
+            # Keep ACP/manual file workflows compatible: a reply still closes the round,
+            # and any files written through its native filesystem tools are scanned.
+            with self._state_lock:
+                self._commit_ready.add(role)
         status = self.fanout.status().get(role.value, {}) if self.fanout is not None else {}
+        with self._state_lock:
+            self._model_output_status[role.value] = {
+                "written_files": list(written),
+                "output_error": output_error,
+                "summary": payload.get("summary", "") if output_error is None else "",
+                "output_mode": "tool_calls" if reply is not None and reply.stop_reason == "tool_calls_completed" else "compatibility_json",
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
         atomic_write_json(paths.root / "seat_status.json", {
             "role": role.value,
             "session_id": status.get("session_id"),
             "status": "active" if status.get("started") else "offline",
-            "last_reply": text[-4000:],
+            "last_reply": reply_text[-4000:],
+            "written_files": written,
+            "output_error": output_error,
             "completed": status.get("completed", 0),
             "failed": status.get("failed", 0),
             "last_error": status.get("last_error"),
@@ -1620,6 +2209,32 @@ class RTSRuntime:
 Runtime = RTSRuntime
 RuntimeController = RTSRuntime
 IndependentSeatScheduler = SeatFanout
+
+
+def _decode_model_file_response(text: str) -> dict[str, Any]:
+    """Decode the explicit JSON file-write protocol used by stateless API seats."""
+    if not isinstance(text, str):
+        raise ValueError("ответ модели должен быть текстом")
+    candidate = text.strip()
+    if candidate.startswith("```json"):
+        candidate = candidate[7:]
+        if candidate.endswith("```"):
+            candidate = candidate[:-3].strip()
+    elif candidate.startswith("```"):
+        candidate = candidate[3:]
+        if candidate.endswith("```"):
+            candidate = candidate[:-3].strip()
+    try:
+        value = json.loads(candidate)
+    except json.JSONDecodeError as exc:
+        raise ValueError("ожидается один JSON-объект без поясняющего текста") from exc
+    if not isinstance(value, dict) or set(value) - {"files", "summary"}:
+        raise ValueError("корневой объект должен содержать только files и необязательное summary")
+    if "files" not in value:
+        raise ValueError("в ответе отсутствует files")
+    if "summary" in value and not isinstance(value["summary"], str):
+        raise ValueError("summary должен быть строкой")
+    return value
 
 
 def _decode_json(payload: Any) -> Any:
@@ -1779,6 +2394,46 @@ def _fast_team_summary(squad_id: str, task: Task, summary: Mapping[str, Any]) ->
         "own_unit_ids": [unit["id"] for unit in summary.get("own", [])],
         "enemy_unit_ids": [unit["id"] for unit in summary.get("visible_enemies", [])],
     }, separators=(",", ":"))
+
+
+def _dashboard_map(map_data: Mapping[str, Any] | None, current: Observation | None) -> dict[str, Any] | None:
+    if not isinstance(map_data, Mapping) or current is None:
+        return None
+    if map_data.get("match_id") != current.match_id:
+        return None
+    width, height, rows = map_data.get("width"), map_data.get("height"), map_data.get("rows")
+    if type(width) is not int or type(height) is not int or width < 1 or height < 1:
+        return None
+    if width * height > 1_000_000 or not isinstance(rows, list) or len(rows) != height:
+        return None
+    if any(not isinstance(row, str) or len(row) != width for row in rows):
+        return None
+    def unit_view(unit: UnitObservation) -> dict[str, Any]:
+        return {
+            "id": unit.unit_id, "type": unit.type, "domain": unit.domain,
+            "x": unit.point.x, "y": unit.point.y, "building": unit.building,
+            "hp_ratio": round(unit.hp / unit.max_hp, 3),
+        }
+    resources = []
+    raw_resources = map_data.get("resources", [])
+    if not isinstance(raw_resources, (list, tuple)):
+        raw_resources = []
+    for item in raw_resources:
+        if not isinstance(item, Mapping):
+            continue
+        x, y = item.get("x"), item.get("y")
+        if type(x) is int and type(y) is int and 0 <= x < width and 0 <= y < height:
+            resources.append([x, y])
+    return {
+        "match_id": current.match_id, "seq": current.seq, "game_s": current.game_s,
+        "map_version": current.map_version, "path": str(map_data.get("path") or ""),
+        "width": width, "height": height, "rows": rows,
+        "legend": dict(map_data.get("legend")) if isinstance(map_data.get("legend"), Mapping) else {},
+        "resources": resources,
+        "own": [unit_view(unit) for unit in current.own if 0 <= unit.point.x < width and 0 <= unit.point.y < height],
+        "allies": [unit_view(unit) for unit in current.allies if 0 <= unit.point.x < width and 0 <= unit.point.y < height],
+        "enemies": [unit_view(unit) for unit in current.enemies if 0 <= unit.point.x < width and 0 <= unit.point.y < height],
+    }
 
 
 def _map_brief(map_data: Mapping[str, Any]) -> dict[str, Any]:

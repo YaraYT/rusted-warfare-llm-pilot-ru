@@ -1,6 +1,7 @@
 src/rw/rebuild/agent/Agent.java
 src/rw/rebuild/agent/BuildPayload.java
 src/rw/rebuild/agent/CommandPolicy.java
+src/rw/rebuild/agent/ControlTargetPolicy.java
 src/rw/rebuild/agent/CommandRequest.java
 src/rw/rebuild/agent/ConfirmationPolicy.java
 src/rw/rebuild/agent/FootprintPolicy.java

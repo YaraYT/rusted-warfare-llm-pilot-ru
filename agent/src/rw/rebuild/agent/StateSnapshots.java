@@ -80,8 +80,10 @@ final class StateSnapshots {
         return Json.write(result);
     }
 
-    static String snapshot(l engine, String matchId, long seq, Set<Long> delegated) {
-        n team = engine.bs;
+    static String snapshot(l engine, String matchId, long seq, n team, Set<Long> delegated) {
+        if (team == null) {
+            throw new IllegalArgumentException("local player is not confirmed");
+        }
         Map<String, Object> result = base("snapshot", engine, matchId, seq);
         Map<String, Object> teamData = new LinkedHashMap<String, Object>();
         teamData.put("id", Integer.valueOf(team.k));

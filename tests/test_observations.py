@@ -17,6 +17,16 @@ def observation(seq=1, game_s=10, match="m1", own=(), enemies=()):
 
 
 class ObservationStoreTests(unittest.TestCase):
+    def test_clear_discards_current_and_previous_after_control_identity_loss(self):
+        store = ObservationStore()
+        store.ingest(observation(own=(unit(1),)))
+        store.ingest(observation(seq=2, own=(unit(1), unit(2))))
+        generation = store.generation
+        store.clear()
+        self.assertIsNone(store.latest)
+        self.assertIsNone(store.previous)
+        self.assertEqual(store.generation, generation + 1)
+
     def test_old_snapshot_cannot_replace_newer_snapshot(self):
         store = ObservationStore()
         self.assertTrue(store.ingest(observation(seq=2, game_s=11)).accepted)

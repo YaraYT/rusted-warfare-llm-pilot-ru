@@ -134,7 +134,7 @@ final class NdjsonServer {
     private Map<String, Object> hello() {
         Map<String, Object> hello = new LinkedHashMap<String, Object>();
         hello.put("type", "hello");
-        hello.put("protocol", Integer.valueOf(1));
+        hello.put("protocol", Integer.valueOf(2));
         hello.put("time_unit", "game_seconds");
         hello.put("coordinate_unit", "grid");
         hello.put("required", Arrays.asList("request_id", "task_id", "actor", "verb",

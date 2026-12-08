@@ -2,10 +2,13 @@ Rusted Warfare LLM Pilot
 Copyright 2026 Crystalhihihi
 
 Created by Crystalhihihi (https://github.com/Crystalhihihi).
-If you use, modify, or redistribute this project or substantial portions of it,
+This Russian-language fork is an independent derivative project. If you use,
+modify, or redistribute the original project or substantial portions of it,
 please keep this NOTICE file and credit the original author.
 
 This project is not affiliated with Corroding Games.
 Rusted Warfare is a game by Corroding Games — please support the official game.
-For single-player research and reverse-engineering study only.
-Do NOT use in multiplayer/online matches.
+
+Single-player research is the primary supported use. Multiplayer support is
+experimental, is not guaranteed to work or improve the chance of winning, and
+must only be used after obtaining the consent of all other match participants.

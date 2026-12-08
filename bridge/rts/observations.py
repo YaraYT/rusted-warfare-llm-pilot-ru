@@ -87,6 +87,8 @@ class Observation:
     enemies: tuple[UnitObservation, ...] = ()
     funds: int = 0
     income: int | None = None
+    team_id: int | None = None
+    allies: tuple[UnitObservation, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.match_id or self.seq < 0 or self.game_s < 0 or self.map_version < 0:
@@ -95,10 +97,13 @@ class Observation:
             raise ValueError("funds cannot be negative")
         own_ids = [unit.unit_id for unit in self.own]
         enemy_ids = [unit.unit_id for unit in self.enemies]
-        if len(set(own_ids)) != len(own_ids) or len(set(enemy_ids)) != len(enemy_ids):
-            raise ValueError("duplicate unit ids")
-        if set(own_ids) & set(enemy_ids):
-            raise ValueError("a unit cannot be both own and enemy")
+        ally_ids = [unit.unit_id for unit in self.allies]
+        if any(len(set(ids)) != len(ids) for ids in (own_ids, enemy_ids, ally_ids)):
+            raise ValueError("duplicate unit ids within an ownership group")
+        if set(own_ids) & set(enemy_ids) or set(own_ids) & set(ally_ids) or set(enemy_ids) & set(ally_ids):
+            raise ValueError("a unit cannot belong to multiple observation groups")
+        if self.team_id is not None and (type(self.team_id) is not int or self.team_id < 0):
+            raise ValueError("team_id must be a non-negative integer")
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +119,13 @@ class ObservationStore:
     previous: Observation | None = None
     generation: int = 0
     rejections: list[str] = field(default_factory=list)
+
+    def clear(self) -> None:
+        """Discard stale observations when the agent loses its local-player identity."""
+        if self.latest is not None or self.previous is not None:
+            self.latest = None
+            self.previous = None
+            self.generation += 1
 
     def ingest(self, observation: Observation) -> IngestResult:
         current = self.latest
@@ -157,6 +169,8 @@ class ObservationStore:
             "income": current.income,
             "own_by_type": _counts(current.own),
             "visible_enemies_by_type": _counts(current.enemies),
+            "allies_by_type": _counts(current.allies),
+            "team_id": current.team_id,
             "changes": self.changes(),
         }
 
@@ -182,6 +196,7 @@ class ObservationStore:
             "own": own,
             "production_facilities": facilities,
             "visible_enemies": [unit.summary() for unit in current.enemies],
+            "allies": [unit.summary() for unit in current.allies],
             "changes": self.changes(),
         }
 

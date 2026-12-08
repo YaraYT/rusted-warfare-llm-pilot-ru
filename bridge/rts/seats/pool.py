@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import Callable, Mapping
 
 from bridge.rts.contracts import Role
-from bridge.rts.seats.acp import ACPSeat, SeatReply, SubprocessACPTransport
-from bridge.rts.seats.config import SEAT_CONFIGS, SLOW_ROLES
+from bridge.rts.seats.acp import ACPSeat, SubprocessACPTransport
+from bridge.rts.seats.protocol import SeatReply, SLOW_ROLES
+from bridge.rts.seats.config import SEAT_CONFIGS
 
 
 @dataclass(frozen=True, slots=True)

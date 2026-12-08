@@ -82,6 +82,21 @@ class AsyncFastRunner:
                 "in_flight": len(self._in_flight),
             }
 
+    def reset(self) -> None:
+        """Drop pending decisions and start a fresh worker pool without waiting for old I/O."""
+        with self._lock:
+            old_executor = self._executor
+            self._executor = ThreadPoolExecutor(
+                max_workers=self._max_workers,
+                thread_name_prefix="rts-fast",
+            )
+            self._in_flight.clear()
+            self._closed = False
+            self._submitted = 0
+            self._completed = 0
+            self._failed = 0
+        old_executor.shutdown(wait=False, cancel_futures=True)
+
     def close(self) -> None:
         with self._lock:
             if self._closed:

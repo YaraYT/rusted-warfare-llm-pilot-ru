@@ -1,0 +1,597 @@
+<!DOCTYPE html>
+<html lang="ru">
+ <head>
+  <meta charset="utf-8"/>
+  <meta content="width=device-width,initial-scale=1" name="viewport"/>
+  <title>
+   Rusted Warfare LLM Pilot RU
+  </title>
+  <link href="/style.css" rel="stylesheet"/>
+ </head>
+ <body>
+  <div class="shell">
+   <header>
+    <div>
+     <div class="eyebrow">
+      ЛОКАЛЬНЫЙ ЦЕНТР УПРАВЛЕНИЯ
+     </div>
+     <h1>
+      Rusted Warfare
+      <span>
+       LLM Pilot RU
+      </span>
+     </h1>
+     <p>
+      Управление игровой сессией, ролями и подключением ИИ
+     </p>
+    </div>
+    <div class="status">
+     <i id="lamp">
+     </i>
+     <span id="state">
+      Проверка состояния…
+     </span>
+    </div>
+   </header>
+   <div class="layout">
+    <aside class="panel controls">
+     <div class="section-title">
+      СЕССИЯ
+     </div>
+     <label class="field-label" for="objective">
+      Цель текущей сессии
+     </label>
+     <textarea id="objective" placeholder="Опишите намерение. Способ достижения выбирают модели." rows="4"></textarea>
+     <div class="section-title spaced">
+      АКТИВНЫЕ РОЛИ
+     </div>
+     <div class="roles" id="roles">
+     </div>
+     <div class="actions">
+      <button class="secondary" id="save">
+       Сохранить роли
+      </button>
+      <button class="primary" id="start">
+       Запустить игру и ИИ-агента
+      </button>
+      <button class="danger" disabled="" id="stop">
+       Остановить
+      </button>
+     </div>
+     <p class="hint">
+      Кнопка запускает всю цепочку: собирает агент при необходимости, запускает Rusted Warfare с внедрённым агентом, подключает игровой канал и активирует выбранные ИИ-роли. После открытия игры самостоятельно начните матч. ИИ начнёт принимать решения, когда получит первый игровой снимок.
+     </p>
+     <div class="agent-state" id="agent-state">
+      <b>
+       Игровой агент:
+      </b>
+      ожидает запуска
+     </div>
+     <section class="panel multiplayer-panel">
+      <div class="panel-head">
+       <div>
+        <div class="section-title">
+         ПРАВА УЧАСТНИКОВ
+        </div>
+        <h2>
+         Разрешение мультиплеера
+        </h2>
+       </div>
+       <span class="tag" id="multiplayer-tag">
+        ВЫКЛЮЧЕНО
+       </span>
+      </div>
+      <label class="multiplayer-toggle">
+       <input id="multiplayer-toggle" type="checkbox"/>
+       <span>
+        <b>
+         Разрешить агенту работать в мультиплеере
+        </b>
+        <small>
+         По умолчанию выключено. Изменение применяется только после перезапуска игры с агентом.
+        </small>
+       </span>
+      </label>
+      <p class="hint warning">
+       Не включайте эту функцию для публичных матчей без предварительного согласия остальных участников. Вы отвечаете за получение разрешения и соблюдение правил конкретного сервера.
+      </p>
+     </section>
+    </aside>
+    <main class="workspace">
+     <nav aria-label="Разделы панели" class="view-tabs" role="tablist">
+      <button aria-selected="true" class="view-tab active" data-tab="overview" role="tab" type="button">
+       Обзор
+      </button>
+      <button aria-selected="false" class="view-tab" data-tab="models" role="tab" type="button">
+       Модели и настройки
+      </button>
+      <button aria-selected="false" class="view-tab" data-tab="messages" role="tab" type="button">
+       Сообщения моделей
+      </button>
+      <button aria-selected="false" class="view-tab" data-tab="control" role="tab" type="button">
+       Центр управления
+      </button>
+     </nav>
+     <section class="panel map-panel" data-tab-panel="overview">
+      <div class="panel-head">
+       <div>
+        <div class="section-title">
+         РАБОЧАЯ ОБЛАСТЬ
+        </div>
+        <h2>
+         Карта и состояние матча
+        </h2>
+       </div>
+       <span class="tag" id="match-tag">
+        НЕТ ТЕЛЕМЕТРИИ
+       </span>
+      </div>
+      <div class="map" id="map-viewport">
+       <canvas aria-label="Карта текущего матча" id="match-map">
+       </canvas>
+       <div class="map-empty" id="map-empty">
+        <div class="crosshair">
+         ⌖
+        </div>
+        <strong>
+         Ожидание игрового снимка
+        </strong>
+        <span>
+         После подключения агента здесь появятся карта и актуальное состояние матча.
+        </span>
+       </div>
+      </div>
+      <div class="map-footer">
+       <span id="map-info">
+        Карта не получена
+       </span>
+       <span id="map-coordinate">
+        Координаты: —
+       </span>
+      </div>
+      <label class="vision-toggle">
+       <input disabled="" id="map-image-toggle" type="checkbox"/>
+       <span>
+        <b>
+         Передавать изображение карты моделям
+        </b>
+        <small id="map-image-state">
+         Динамическое управление доступно после подключения runtime. Для неподдерживаемой модели будет использован текстовый режим.
+        </small>
+       </span>
+      </label>
+      <div class="control-target" id="control-target">
+       <b>
+        Цель управления:
+       </b>
+       ожидается игровой снимок.
+      </div>
+      <div class="map-legend">
+       <span>
+        <i class="terrain-land">
+        </i>
+        Земля
+       </span>
+       <span>
+        <i class="terrain-water">
+        </i>
+        Вода
+       </span>
+       <span>
+        <i class="terrain-bridge">
+        </i>
+        Мост
+       </span>
+       <span>
+        <i class="terrain-lava">
+        </i>
+        Лава
+       </span>
+       <span>
+        <i class="terrain-cliff">
+        </i>
+        Скалы
+       </span>
+       <span>
+        <i class="terrain-resource">
+        </i>
+        Ресурс
+       </span>
+       <span>
+        <i class="terrain-own">
+        </i>
+        Свои
+       </span>
+       <span>
+        <i class="terrain-ally">
+        </i>
+        Союзники
+       </span>
+       <span>
+        <i class="terrain-enemy">
+        </i>
+        Противник
+       </span>
+      </div>
+      <div class="metrics">
+       <div>
+        <small>
+         Контроллер
+        </small>
+        <b id="controller-metric">
+         Остановлен
+        </b>
+       </div>
+       <div>
+        <small>
+         PID
+        </small>
+        <b id="pid-metric">
+         —
+        </b>
+       </div>
+       <div>
+        <small>
+         Начало сессии
+        </small>
+        <b id="started-metric">
+         —
+        </b>
+       </div>
+      </div>
+     </section>
+     <section class="panel" data-tab-panel="models">
+      <div class="panel-head">
+       <div>
+        <div class="section-title">
+         ЕДИНАЯ СИСТЕМА МОДЕЛЕЙ
+        </div>
+        <h2>
+         Провайдеры и модели
+        </h2>
+       </div>
+       <span class="tag">
+        OPENAI-COMPATIBLE
+       </span>
+      </div>
+      <p class="hint">
+       Поддерживается API формата OpenAI Chat Completions. Укажите адрес API, техническое имя модели и ключ. Провайдеры с совместимым API подключаются без отдельного адаптера.
+      </p>
+      <div class="mode-switch">
+       <label>
+        <input checked="" name="model-mode" type="radio" value="shared"/>
+        Одна конфигурация для всех ролей
+       </label>
+       <label>
+        <input name="model-mode" type="radio" value="individual"/>
+        Отдельная конфигурация для каждой роли
+       </label>
+      </div>
+      <div class="provider-form" id="shared-config">
+       <h3>
+        Общий провайдер
+       </h3>
+       <div class="form-grid">
+        <label>
+         Base URL
+         <input id="shared-url" placeholder="https://api.openai.com/v1" value="https://api.openai.com/v1"/>
+        </label>
+        <label>
+         Модель
+         <select id="shared-preset">
+         </select>
+         <input id="shared-model" placeholder="Техническое имя модели"/>
+        </label>
+        <label>
+         API-ключ
+         <input autocomplete="new-password" id="shared-key" placeholder="Вставьте API-ключ" type="password"/>
+        </label>
+        <label class="wide-field">
+         Резервные модели (по одной на строку)
+         <textarea id="shared-fallbacks" placeholder="provider/model-fallback-1&#10;provider/model-fallback-2" rows="3"></textarea>
+         <small>При сбое основной модели будет проверена следующая. Все запросы используют тот же API-ключ и Base URL.</small>
+        </label>
+        <label>
+         Reasoning effort
+         <select id="shared-effort">
+          <option value="none">
+           Не передавать
+          </option>
+          <option value="low">
+           low
+          </option>
+          <option value="medium">
+           medium
+          </option>
+          <option value="high">
+           high
+          </option>
+          <option value="max">
+           max
+          </option>
+         </select>
+        </label>
+       </div>
+       <div class="key-state" id="shared-key-state">
+        Ключ не отображается и не передаётся обратно
+       </div>
+       <div class="api-probe-actions">
+        <button class="secondary" id="test-shared-api" type="button">
+         Проверить API общей модели
+        </button>
+        <div aria-live="polite" class="api-probe-result" hidden="" id="shared-api-result" role="status">
+        </div>
+       </div>
+       <div class="compatibility-heading">
+        Режим для каждой роли
+       </div>
+       <div class="compatibility-grid" id="shared-compatibility">
+       </div>
+      </div>
+      <div class="role-models" hidden="" id="individual-config">
+      </div>
+      <div class="provider-form fast-form">
+       <h3>
+        Быстрый слой (отдельная модель)
+       </h3>
+       <div class="form-grid">
+        <label>
+         Base URL
+         <input id="fast-url" placeholder="https://api.example.com/v1"/>
+        </label>
+        <label>
+         Модель
+         <select id="fast-preset">
+         </select>
+         <input id="fast-model" placeholder="Техническое имя модели"/>
+        </label>
+        <label>
+         API-ключ
+         <input autocomplete="new-password" id="fast-key" placeholder="Новый ключ (необязательно)" type="password"/>
+        </label>
+        <label class="wide-field">
+         Резервные модели (по одной на строку)
+         <textarea id="fast-fallbacks" placeholder="provider/fast-fallback-1&#10;provider/fast-fallback-2" rows="3"></textarea>
+         <small>Ротация не меняет API-ключ быстрого слоя.</small>
+        </label>
+       </div>
+       <div class="key-state" id="fast-key-state">
+        Ключ не задан
+       </div>
+       <div class="api-probe-actions">
+        <button class="secondary" id="test-fast" type="button">
+         Проверить API быстрого слоя
+        </button>
+        <div aria-live="polite" class="api-probe-result" hidden="" id="fast-api-result" role="status">
+        </div>
+       </div>
+      </div>
+      <div class="actions horizontal">
+       <button class="primary" id="save-models">
+        Сохранить конфигурацию
+       </button>
+      </div>
+      <p class="hint">
+       Ключи сохраняются локально в secret.toml и не включаются в config.toml. Не добавляйте secret.toml в Git и не передавайте его третьим лицам.
+      </p>
+      <div class="provider-form">
+       <h3>
+        Сохранённые модели
+       </h3>
+       <div aria-live="polite" class="model-grid" id="models">
+       </div>
+      </div>
+      <div class="provider-form">
+       <h3>
+        Ограничения запросов
+       </h3>
+       <div class="throttle-options">
+        <label>
+         <input id="delay-enabled" type="checkbox"/>
+         Искусственная задержка между запросами
+        </label>
+        <label>
+         Задержка, секунд
+         <input id="delay-seconds" max="3600" min="0" step="0.1" type="number" value="0"/>
+        </label>
+        <label>
+         <input id="rate-limit-enabled" type="checkbox"/>
+         Ограничить количество запросов
+        </label>
+        <label>
+         Запросов в минуту
+         <input id="requests-per-minute" max="10000" min="1" step="1" type="number" value="60"/>
+        </label>
+       </div>
+       <div class="parallelism-options">
+        <label>
+         <input id="parallelism-enabled" type="checkbox"/>
+         Ограничить параллельные запросы к моделям
+        </label>
+        <label>
+         Максимум одновременно
+         <input id="parallelism-max" max="5" min="1" step="1" type="number" value="1"/>
+        </label>
+       </div>
+       <p class="hint">
+        При включении контроллер не ставит новые запросы в работу, если достигнут лимит. При равных условиях первым получает свободный слот Главнокомандующий. Лимит относится к пяти стратегическим ролям; быстрый слой сохраняет собственную асинхронную обработку. Частотный лимит считается по системным минутам.
+       </p>
+       <button class="secondary" id="save-throttle">
+        Сохранить ограничения
+       </button>
+       <span class="key-state" id="throttle-state">
+       </span>
+      </div>
+     </section>
+     <section class="panel management-panel" data-tab-panel="control" hidden>
+      <div class="panel-head">
+       <div>
+        <div class="section-title">ОПЕРАТИВНЫЕ ДЕЙСТВИЯ</div>
+        <h2>Центр управления</h2>
+       </div>
+       <span class="tag">БЕЗ ПЕРЕЗАПУСКА ИГРЫ</span>
+      </div>
+      <div class="management-grid">
+       <article class="management-card">
+        <div class="management-card-head">
+         <div>
+          <h3>Управление ИИ</h3>
+          <p>Приостановить принятие решений или вернуть ИИ в текущий матч, не закрывая Rusted Warfare и игровой агент.</p>
+         </div>
+         <span class="state-pill" id="ai-state">Runtime не подключён</span>
+        </div>
+        <div class="management-actions">
+         <button class="primary" disabled id="ai-toggle" type="button">Приостановить ИИ</button>
+         <button class="secondary" disabled id="ai-restart" type="button">Перезапустить ИИ</button>
+        </div>
+        <p class="hint" id="ai-control-message">Действия станут доступны после подключения runtime.</p>
+       </article>
+       <article class="management-card">
+        <div class="management-card-head">
+         <div>
+          <h3>Сборка игрового агента</h3>
+          <p>Пересобрать модифицированный JAR после изменения Java-скриптов агента.</p>
+         </div>
+         <span class="state-pill">ТРЕБУЕТСЯ JDK</span>
+        </div>
+        <div class="management-actions">
+         <button class="secondary" id="agent-rebuild" type="button">Обновить сборку агента</button>
+        </div>
+        <div aria-live="polite" class="operation-result" id="agent-rebuild-state" role="status">Сборка не запускалась.</div>
+        <p class="hint">Новый JAR будет использован при следующем запуске Rusted Warfare. Уже загруженный в JVM агент нельзя заменить на лету; матч и текущий процесс не будут закрыты этой кнопкой.</p>
+       </article>
+      </div>
+      <section class="rotation-health-card">
+       <div class="panel-head">
+        <div>
+         <div class="section-title">ДОСТУПНОСТЬ ПРОВАЙДЕРСКИХ МОДЕЛЕЙ</div>
+         <h3>Состояние ротации</h3>
+        </div>
+        <span class="tag" id="rotation-status-tag">ОЖИДАНИЕ RUNTIME</span>
+       </div>
+       <p class="hint">Основная модель проверяется первой. Временно недоступная модель пропускается на время cooldown и автоматически возвращается в приоритет, когда снова доступна. Переключения API-ключей нет.</p>
+       <div class="rotation-list" id="rotation-health"><div class="rotation-empty">Нет данных о ротации. Запустите ИИ и дождитесь первого обращения к провайдеру.</div></div>
+      </section>
+     </section>
+     <section class="panel" data-tab-panel="overview">
+      <div class="panel-head">
+       <div>
+        <div class="section-title">
+         ДИАГНОСТИКА
+        </div>
+        <h2>
+         Состояние компонентов
+        </h2>
+       </div>
+       <span class="tag">
+        ЖИВАЯ ПРОВЕРКА
+       </span>
+      </div>
+      <div class="diagnostics" id="diagnostics">
+      </div>
+     </section>
+     <section class="panel events" data-tab-panel="overview">
+      <div class="panel-head">
+       <div>
+        <div class="section-title">
+         СИСТЕМА
+        </div>
+        <h2>
+         События и ошибки
+        </h2>
+       </div>
+       <span class="tag">
+        ЛОКАЛЬНО
+       </span>
+      </div>
+      <div class="event-list" id="event-list">
+       <div class="event">
+        Панель готова. Ожидание диагностики.
+       </div>
+      </div>
+      <h3 class="log-heading">
+       Последние сообщения контроллера
+      </h3>
+      <pre class="controller-log" id="controller-log">Журнал появится после запуска контроллера.</pre>
+     </section>
+     <section class="panel model-events-panel" data-tab-panel="messages">
+      <div class="panel-head">
+       <div>
+        <div class="section-title">
+         ПРОВАЙДЕРСКИЙ ОБМЕН
+        </div>
+        <h2>
+         Запросы, ответы и инструменты
+        </h2>
+       </div>
+       <span class="tag" id="model-event-count">
+        НЕТ СОБЫТИЙ
+       </span>
+      </div>
+      <p class="hint">
+       Здесь показываются запросы и ответы моделей, вызовы инструментов и результаты файловых операций. Отдельно отображаются реальные события исполнительного слоя и квитанции игрового агента: предложение модели не считается принятой или завершённой командой. Задержка и токены доступны только при наличии данных провайдера. Base64 изображений, API-ключи и заголовки авторизации не сохраняются; скрытые рассуждения не извлекаются.
+      </p>
+      <div class="model-events" id="model-events">
+       <div class="event">
+        Ожидание взаимодействия с моделью.
+       </div>
+      </div>
+     </section>
+    </main>
+   </div>
+   <footer>
+    Работает локально на этом компьютере · API не публикуется в локальную сеть
+   </footer>
+  </div>
+  <div aria-labelledby="consent-title" aria-modal="true" class="consent-screen" hidden="" id="multiplayer-consent" role="dialog">
+   <div class="consent-card">
+    <div class="eyebrow">
+     ОБЯЗАТЕЛЬНОЕ ПОДТВЕРЖДЕНИЕ
+    </div>
+    <h2 id="consent-title">
+     Включение мультиплеера
+    </h2>
+    <p>
+     Вы собираетесь разрешить Rusted Warfare LLM Pilot использовать игровой агент в сетевых матчах.
+    </p>
+    <p>
+     <strong>
+      Продолжая, вы подтверждаете, что:
+     </strong>
+    </p>
+    <ul>
+     <li>
+      все остальные игроки матча заранее уведомлены об использовании программы;
+     </li>
+     <li>
+      вы получили их явное согласие на использование ИИ-агента;
+     </li>
+     <li>
+      правила сервера и условия конкретного матча допускают такое использование;
+     </li>
+     <li>
+      вы несёте ответственность за получение этих разрешений и прекращаете использование, если согласие отозвано.
+     </li>
+    </ul>
+    <p class="warning">
+     Это подтверждение не означает, что мультиплеер разрешён правилами любого сервера. Не используйте программу скрытно или вопреки воле участников.
+    </p>
+    <label class="consent-check">
+     <input id="consent-confirm" type="checkbox"/>
+     Я подтверждаю, что имею согласие всех остальных участников и разрешение на использование программы в этом матче.
+    </label>
+    <div class="consent-actions">
+     <button class="secondary" id="consent-cancel">
+      Отмена
+     </button>
+     <button class="primary" disabled="" id="consent-enable">
+      Подтверждаю и включаю
+     </button>
+    </div>
+   </div>
+  </div>
+  <script src="/app.js">
+  </script>
+ </body>
+</html>
+

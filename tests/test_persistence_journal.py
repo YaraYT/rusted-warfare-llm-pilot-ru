@@ -150,6 +150,22 @@ class JournalTests(unittest.TestCase):
         journal.publish(event)
         self.assertEqual(len(journal.events), 1)
 
+    def test_subscribers_receive_new_events_once(self):
+        journal = ActionJournal()
+        received = []
+        journal.subscribe(received.append)
+        event = self.event()
+        journal.publish(event)
+        journal.publish(event)
+        self.assertEqual(received, [event])
+
+    def test_subscriber_failure_does_not_break_journal_publish(self):
+        journal = ActionJournal()
+        journal.subscribe(lambda _event: (_ for _ in ()).throw(RuntimeError("observer failed")))
+        event = self.event()
+        journal.publish(event)
+        self.assertEqual(journal.events, [event])
+
     def test_system_cannot_invent_model_decisions(self):
         with self.assertRaises(ValueError):
             self.event(actor=Role.SYSTEM)

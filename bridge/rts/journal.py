@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .contracts import GridPoint, Role
 from .persistence import append_jsonl
@@ -67,6 +67,13 @@ class ActionJournal:
         self.path = Path(path) if path else None
         self.events: list[ActionEvent] = []
         self._ids: set[str] = set()
+        self._subscribers: list[Callable[[ActionEvent], Any]] = []
+
+    def subscribe(self, callback: Callable[[ActionEvent], Any]) -> None:
+        if not callable(callback):
+            raise TypeError("journal subscriber must be callable")
+        if callback not in self._subscribers:
+            self._subscribers.append(callback)
 
     def publish(self, event: ActionEvent) -> None:
         if event.event_id in self._ids:
@@ -75,6 +82,12 @@ class ActionJournal:
         self.events.append(event)
         if self.path:
             append_jsonl(self.path, event.as_dict())
+        for callback in tuple(self._subscribers):
+            try:
+                callback(event)
+            except Exception:
+                # Observability must never interrupt game-state processing.
+                continue
 
     def for_role(self, role: Role, limit: int = 50) -> list[dict[str, Any]]:
         if limit <= 0:

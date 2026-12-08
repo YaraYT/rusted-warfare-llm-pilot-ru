@@ -10,11 +10,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from bridge.rts.contracts import Command, GridPoint, Receipt, ReceiptStage, Role, TaskStatus
 from bridge.rts.executor import RecordingTransport
+from bridge.rts.game_link import GameLink
+from bridge.rts.journal import ActionEvent
 from bridge.rts.fast import FastLayer, FastOption
 from bridge.rts.observations import Observation, ObservationStore, UnitObservation
 from bridge.rts.persistence import atomic_write_json
 from bridge.rts.roster import Roster
-from bridge.rts.runtime import RTSRuntime
+from bridge.rts.runtime import RTSRuntime, SeatFanout, SeatRequest, _dashboard_map
 from bridge.rts.seats import SEAT_CONFIGS, SLOW_ROLES, SeatReply
 
 
@@ -157,6 +159,56 @@ class RuntimeTests(unittest.TestCase):
         )
         self.runtimes.append(runtime)
         return runtime
+
+    def test_map_image_toggle_changes_the_next_request_and_reports_local_team_limit(self):
+        link = GameLink()
+        link._accept_control_context({
+            "status": "active", "source": "local_player", "role": "client",
+            "team_id": 6, "match_id": "m1", "message": "local player confirmed",
+        })
+        link._accept_map({
+            "type": "map", "complete": True, "match_id": "m1", "seq": 1,
+            "game_s": 0, "width": 2, "height": 2, "rows": ["..", "~~"],
+            "resources": [],
+        })
+        link._accept_snapshot({
+            "type": "snapshot", "match_id": "m1", "seq": 2, "game_s": 10,
+            "team": {"id": 6, "funds": 100},
+            "own": [{"id": 1, "type": "builder", "team": 6, "domain": "build", "x": 0, "y": 0, "hp": 100, "max_hp": 100}],
+            "allies": [], "visible_enemies": [],
+        })
+        runtime = RTSRuntime(
+            link, fast_layer=FastLayer(FakeFastTransport()),
+            work_root=Path(self.temporary.name) / "image-runtime", fast_enabled=False,
+        )
+        self.runtimes.append(runtime)
+        self.assertIsNone(runtime.seat_request(Role.COMMANDER).image_data_url)
+        result = runtime.set_map_image_enabled(True)
+        self.assertTrue(result["accepted"] and result["applied"])
+        request = runtime.seat_request(Role.COMMANDER)
+        self.assertTrue(request.image_data_url.startswith("data:image/png;base64,"))
+        self.assertEqual(request.image_metadata["seq"], 2)
+        self.assertIn('"visual_map"', request.prompt)
+        summary = runtime.summary()
+        self.assertEqual(summary["control_target"]["current_team_id"], 6)
+        self.assertEqual(summary["control_target"]["binding"], "local_player")
+        self.assertEqual(summary["control_target"]["status"], "active")
+        runtime.set_map_image_enabled(False)
+        self.assertIsNone(runtime.seat_request(Role.COMMANDER).image_data_url)
+
+    def test_action_journal_receipts_are_visible_in_model_event_timeline(self):
+        runtime = self.runtime()
+        runtime.journal.publish(ActionEvent(
+            "m1", 4, 25, Role.LAND, "receipt", "task-7",
+            "move request-9: accepted", detail={"accepted_count": 2},
+        ))
+        events = runtime.model_events.recent(10)
+        action = next(item for item in events if item["phase"] == "game_action")
+        self.assertEqual(action["event_kind"], "receipt")
+        self.assertEqual(action["state"], "accepted")
+        self.assertEqual(action["match_id"], "m1")
+        self.assertEqual(action["task_id"], "task-7")
+        self.assertEqual(action["detail"]["accepted_count"], 2)
 
     def test_user_directive_is_visible_without_becoming_a_game_action(self):
         runtime = self.runtime(directive="Самостоятельно выбери постройку заводов и улучшения")
@@ -972,7 +1024,7 @@ class SeatFanoutTests(unittest.TestCase):
             runtime.close()
         self.temporary.cleanup()
 
-    def runtime(self, *, seats):
+    def runtime(self, *, seats, parallelism_enabled=False, max_parallel_requests=1):
         runtime = RTSRuntime(
             transport=RecordingTransport(accepted),
             observations=ObservationStore(),
@@ -980,9 +1032,119 @@ class SeatFanoutTests(unittest.TestCase):
             fast_layer=FastLayer(FakeFastTransport()),
             work_root=Path(self.temporary.name) / f"runtime-{len(self.runtimes)}",
             seat_cadence_s=30,
+            parallelism_enabled=parallelism_enabled,
+            max_parallel_requests=max_parallel_requests,
         )
         self.runtimes.append(runtime)
         return runtime
+
+    def test_parallelism_limit_reserves_the_first_slot_for_commander(self):
+        commander = FakeSeat(Role.COMMANDER)
+        land = FakeSeat(Role.LAND)
+        runtime = self.runtime(
+            seats={Role.LAND: land, Role.COMMANDER: commander},
+            parallelism_enabled=True,
+            max_parallel_requests=1,
+        )
+        runtime.observations.ingest(observation(own=(unit(1),)))
+        runtime.fanout.submit_all()
+        status = runtime.fanout.status()
+        self.assertTrue(status["commander"]["pending"])
+        self.assertFalse(status["land"]["pending"])
+        self.assertEqual(runtime.fanout.parallelism_status()["occupied"], 1)
+
+    def test_parallelism_dispatches_next_role_when_a_slot_frees_without_new_snapshot(self):
+        gate = threading.Event()
+        commander = FakeSeat(Role.COMMANDER, gate)
+        land = FakeSeat(Role.LAND)
+        runtime = self.runtime(
+            seats={Role.LAND: land, Role.COMMANDER: commander},
+            parallelism_enabled=True,
+            max_parallel_requests=1,
+        )
+        runtime.start(connect=False, start_seats=True)
+        runtime.tick(observation(own=(unit(1),)))
+        self.assertTrue(_wait_for(lambda: runtime.fanout.status()["commander"]["in_flight"]))
+        self.assertFalse(runtime.fanout.status()["land"]["in_flight"])
+        gate.set()
+        self.assertTrue(_wait_for(lambda: len(land.prompt_calls) == 1), runtime.fanout.status())
+
+    def test_parallelism_disabled_preserves_concurrent_role_submissions(self):
+        commander = FakeSeat(Role.COMMANDER)
+        land = FakeSeat(Role.LAND)
+        runtime = self.runtime(seats={Role.LAND: land, Role.COMMANDER: commander})
+        runtime.observations.ingest(observation(own=(unit(1),)))
+        runtime.fanout.submit_all()
+        status = runtime.fanout.status()
+        self.assertTrue(status["commander"]["pending"])
+        self.assertTrue(status["land"]["pending"])
+
+    def test_air_and_navy_roles_are_skipped_without_owned_units(self):
+        air = FakeSeat(Role.AIR)
+        navy = FakeSeat(Role.NAVY)
+        runtime = self.runtime(seats={Role.AIR: air, Role.NAVY: navy})
+        runtime.observations.ingest(observation(own=(unit(1, domain="land"),)))
+        self.assertIsNone(runtime.seat_request(Role.AIR))
+        self.assertIsNone(runtime.seat_request(Role.NAVY))
+        self.assertEqual(set(runtime._inactive_roles(runtime.observations.latest)), {"air", "navy"})
+
+    def test_air_role_becomes_eligible_when_air_unit_is_present(self):
+        air = FakeSeat(Role.AIR)
+        runtime = self.runtime(seats={Role.AIR: air})
+        runtime.observations.ingest(observation(own=(unit(1, domain="air"),)))
+        self.assertIsNotNone(runtime.seat_request(Role.AIR))
+
+    def test_dashboard_map_contains_terrain_resources_and_current_units(self):
+        current = observation(own=(unit(1, domain="land", point=(1, 0)),))
+        from dataclasses import replace
+        current = replace(current, enemies=(unit(2, domain="land", point=(2, 0)),))
+        map_data = {
+            "match_id": "m1", "path": "maps/test.tmx", "width": 3, "height": 1,
+            "rows": [".~="], "legend": {".": "land", "~": "water", "=": "bridge"},
+            "resources": [{"x": 0, "y": 0}],
+        }
+        result = _dashboard_map(map_data, current)
+        self.assertEqual(result["rows"], [".~="])
+        self.assertEqual(result["resources"], [[0, 0]])
+        self.assertEqual(result["own"][0]["x"], 1)
+        self.assertEqual(result["enemies"][0]["x"], 2)
+        self.assertIsNone(_dashboard_map({**map_data, "match_id": "old"}, current))
+
+    def test_stateless_model_json_response_writes_only_role_authorized_files(self):
+        seat = FakeSeat(Role.BUILD)
+        runtime = self.runtime(seats={Role.BUILD: seat})
+        runtime._seat_reply(Role.BUILD, json.dumps({"files": [{"path": "tasks/plan.json", "content": {"task_id": "plan-1"}}, {"path": "production/units.json", "content": {"plan_id": "units-1"}}], "summary": "plan"}))
+        self.assertTrue((runtime.role_paths[Role.BUILD].tasks / "plan.json").is_file())
+        self.assertTrue((runtime.role_paths[Role.BUILD].production / "units.json").is_file())
+        self.assertIn(Role.BUILD, runtime._commit_ready)
+
+    def test_tool_call_reply_is_registered_without_json_text_wrapper(self):
+        from bridge.rts.seats.protocol import SeatReply
+        seat = FakeSeat(Role.BUILD)
+        runtime = self.runtime(seats={Role.BUILD: seat})
+        path = runtime.role_paths[Role.BUILD].tasks / "tool-created.json"
+        path.write_text(json.dumps({"task_id": "tool-task"}), encoding="utf-8")
+        runtime._seat_reply(Role.BUILD, SeatReply("session", "Создано инструментом", "tool_calls_completed", ("tasks/tool-created.json",)))
+        self.assertIn(Role.BUILD, runtime._commit_ready)
+        status = json.loads((runtime.role_paths[Role.BUILD].root / "seat_status.json").read_text(encoding="utf-8"))
+        self.assertEqual(status["written_files"], ["tasks/tool-created.json"])
+        self.assertIsNone(status["output_error"])
+
+    def test_model_created_task_is_loaded_by_next_runtime_tick(self):
+        seat = FakeSeat(Role.COMMANDER)
+        runtime = self.runtime(seats={Role.COMMANDER: seat})
+        content = task(issuer="commander", assignee="build")
+        runtime._seat_reply(Role.COMMANDER, json.dumps({"files": [{"path": "tasks/commander-plan.json", "content": content}], "summary": "назначить задачу"}))
+        runtime.tick(observation(own=[unit(1, "builder", "build")]))
+        self.assertIn("task-1", runtime.tasks.tasks)
+
+    def test_stateless_model_cannot_write_outside_role_directories(self):
+        seat = FakeSeat(Role.COMMANDER)
+        runtime = self.runtime(seats={Role.COMMANDER: seat})
+        runtime._seat_reply(Role.COMMANDER, json.dumps({"files": [{"path": "../../secret.toml", "content": {"keys": {}}}]}))
+        self.assertFalse((runtime.work_root / "secret.toml").exists())
+        status = json.loads((runtime.role_paths[Role.COMMANDER].root / "seat_status.json").read_text(encoding="utf-8"))
+        self.assertIn("не может записывать", status["output_error"])
 
     def test_only_selected_seat_starts_and_receives_prompts(self):
         build = FakeSeat(Role.BUILD)
@@ -992,6 +1154,24 @@ class SeatFanoutTests(unittest.TestCase):
         self.assertTrue(_wait_for(lambda: len(build.prompt_calls) >= 1))
         self.assertEqual(set(runtime.role_paths), {Role.BUILD})
         self.assertEqual(set(runtime.fanout.status()), {"build"})
+
+    def test_seat_fanout_passes_match_and_observation_context_to_provider(self):
+        class ContextSeat(FakeSeat):
+            def __init__(self, role):
+                super().__init__(role)
+                self.contexts = []
+            def prompt_with_context(self, text, **kwargs):
+                self.contexts.append(kwargs["request_context"])
+                return super().prompt(text, timeout_s=kwargs.get("timeout_s"))
+
+        seat = ContextSeat(Role.BUILD)
+        runtime = self.runtime(seats={Role.BUILD: seat})
+        runtime.start(connect=False, start_seats=True)
+        runtime.tick(observation(seq=9, game_s=55, own=[]))
+        self.assertTrue(_wait_for(lambda: bool(seat.contexts)))
+        self.assertEqual(seat.contexts[0]["match_id"], "m1")
+        self.assertEqual(seat.contexts[0]["observation_seq"], 9)
+        self.assertEqual(seat.contexts[0]["game_s"], 55)
 
     def test_new_snapshot_does_not_discard_a_completed_reply(self):
         gate = threading.Event()
@@ -1053,7 +1233,7 @@ class SeatFanoutTests(unittest.TestCase):
         workbook = runtime.role_paths[Role.LAND].workbook
         atomic_write_json(workbook, {"role": "land", "model_notes": "preserve me"})
         runtime.start(connect=False, start_seats=True)
-        runtime.tick(observation(own=[]))
+        runtime.tick(observation(own=[unit(90, "aircraft", "air"), unit(91, "ship", "navy")]))
         self.assertTrue(_wait_for(lambda: len(seats[Role.AIR].prompt_calls) >= 1))
         self.assertTrue(_wait_for(lambda: len(seats[Role.LAND].prompt_calls) >= 1))
         runtime.tick(observation(seq=2, game_s=11, own=[]))
@@ -1093,7 +1273,7 @@ class SeatFanoutTests(unittest.TestCase):
         seats = {role: FakeSeat(role, fail_start=role is Role.BUILD) for role in SLOW_ROLES}
         runtime = self.runtime(seats=seats)
         runtime.start(connect=False, start_seats=True)
-        runtime.tick(observation(own=[]))
+        runtime.tick(observation(own=[unit(92, "ship", "navy")]))
         self.assertTrue(_wait_for(lambda: len(seats[Role.NAVY].prompt_calls) >= 1))
         self.assertTrue(_wait_for(lambda: runtime.fanout.status()["build"]["failed"] >= 1))
         self.assertFalse(seats[Role.BUILD].started)

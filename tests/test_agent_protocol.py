@@ -504,6 +504,78 @@ class AgentStaticProtocolTests(unittest.TestCase):
         listed = set((AGENT / "sources.txt").read_text(encoding="utf-8").splitlines())
         self.assertEqual(actual, listed)
 
+    def test_local_player_binding_policy_rejects_foreign_or_server_identity(self):
+        javac = shutil.which("javac")
+        java = shutil.which("java")
+        self.assertIsNotNone(javac, "javac is required for local-player policy checks")
+        self.assertIsNotNone(java, "java is required for local-player policy checks")
+        harness = r'''package rw.rebuild.agent;
+
+public final class ControlTargetHarness {
+    private static void check(boolean value, String message) {
+        if (!value) throw new AssertionError(message);
+    }
+
+    public static void main(String[] args) {
+        Object host = new Object();
+        Object client = new Object();
+        check(ControlTargetPolicy.failureReason(host, 2, false, null) == null,
+            "singleplayer local player must be accepted");
+        check(ControlTargetPolicy.failureReason(host, 2, true, host) == null,
+            "network host local player must be accepted");
+        check(ControlTargetPolicy.failureReason(client, 4, true, client) == null,
+            "network client local player must be accepted");
+        check("server_player_not_controllable".equals(
+            ControlTargetPolicy.failureReason(host, -1, true, host)),
+            "administrative/server pseudo player must be rejected");
+        check("local_player_missing".equals(
+            ControlTargetPolicy.failureReason(null, -1, false, null)),
+            "missing game-local identity must be rejected");
+        check("network_local_player_missing".equals(
+            ControlTargetPolicy.failureReason(client, 4, true, null)),
+            "missing network-local identity must be rejected");
+        check("network_local_player_mismatch".equals(
+            ControlTargetPolicy.failureReason(client, 4, true, host)),
+            "foreign network identity must be rejected");
+        System.out.println("control-target-ok");
+    }
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="rw-agent-control-target-") as temporary:
+            output = Path(temporary)
+            harness_path = output / "rw" / "rebuild" / "agent" / "ControlTargetHarness.java"
+            harness_path.parent.mkdir(parents=True)
+            harness_path.write_text(harness, encoding="utf-8")
+            compiled = subprocess.run(
+                [javac, "--release", "8", "-encoding", "UTF-8", "-d", str(output),
+                 str(SRC / "ControlTargetPolicy.java"), str(harness_path)],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+            ran = subprocess.run(
+                [java, "-cp", str(output), "rw.rebuild.agent.ControlTargetHarness"],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+            self.assertIn("control-target-ok", ran.stdout)
+
+    def test_java_agent_pins_only_the_game_local_player_for_observation_and_orders(self):
+        runtime = source("GameRuntime.java")
+        commands = source("GameCommands.java")
+        snapshots = source("StateSnapshots.java")
+        self.assertIn("engine.bX.z", runtime)
+        self.assertNotIn("engine.bX.isServer", runtime)
+        self.assertIn('return "local_player";', runtime)
+        self.assertIn("ControlTargetPolicy.failureReason", runtime)
+        self.assertIn("engine.bs != localPlayer", runtime)
+        self.assertIn("engine.cf.b(controlTeam(engine))", commands)
+        self.assertNotIn("engine.cf.b(engine.bs)", commands)
+        self.assertNotIn("engine.bs", commands)
+        self.assertIn("unit.bX == team", snapshots)
+        self.assertIn("team.d(unit.bX)", snapshots)
+        self.assertIn("team.c(unit.bX) && unit.d(team)", snapshots)
+        self.assertNotIn("engine.bs", snapshots)
+
     def test_envelope_and_receipt_fields_are_explicit(self):
         request = source("CommandRequest.java")
         for field in ("request_id", "task_id", "actor", "verb", "created_game_s",
@@ -706,6 +778,7 @@ class AgentStaticProtocolTests(unittest.TestCase):
         self.assertNotIn("allowMultiplayer", public_launcher)
         self.assertIn('run-with-agent.bat" public', public_launcher)
         self.assertIn("rw-rebuild-agent.jar", private_launcher)
+        self.assertIn("active-agent.txt", private_launcher)
 
     def test_tick_callback_never_mutates_game_object_lists_from_bootstrap(self):
         tick = source("GameTickObject.java")
@@ -799,16 +872,16 @@ class AgentStaticProtocolTests(unittest.TestCase):
         self.assertIn("production_queue", snapshots)
 
     def test_build_and_launcher_use_only_the_new_agent(self):
-        build = (AGENT / "build.sh").read_text(encoding="utf-8")
+        build = (AGENT / "build.py").read_text(encoding="utf-8")
         launcher = (REBUILD / "tools" / "run-with-agent.bat").read_text(encoding="utf-8")
         manifest = (AGENT / "manifest.txt").read_text(encoding="utf-8")
-        self.assertIn("BASH_SOURCE[0]", build)
-        self.assertIn("javac --release 8", build)
-        self.assertIn("jar cfm", build)
-        self.assertIn(' -nt "$class"', build)
-        self.assertIn(' -nt "$OUT_JAR"', build)
+        self.assertIn("Run this Windows build script with Windows Python.", build)
+        self.assertIn("javac", build)
+        self.assertIn("jar", build)
+        self.assertFalse((AGENT / "build.sh").exists())
         self.assertIn("Premain-Class: rw.rebuild.agent.Agent", manifest)
         self.assertIn("rw-rebuild-agent.jar", launcher)
+        self.assertIn("active-agent.txt", launcher)
         self.assertNotIn("\\agent\\dist\\rw-agent.jar", launcher)
         self.assertIn("single_writer_active", source("NdjsonServer.java"))
         self.assertIn("public String currentMatchId()", source("GameRuntime.java"))

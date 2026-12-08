@@ -1,0 +1,76 @@
+# Базовая конфигурация Rusted Warfare LLM Pilot RU.
+# API-ключи задаются через secret.toml или переменные окружения.
+
+[runtime]
+roles = ["commander", "land", "build", "air", "navy"]
+model_mode = "individual"
+fast_enabled = false
+allow_multiplayer = false
+allow_forced_interrupt = false
+match_directory = "matches"
+
+[runtime.compatibility]
+commander = true
+land = true
+build = true
+air = true
+navy = true
+
+[runtime.parallelism]
+enabled = false
+max_requests = 1
+
+[runtime.throttle]
+delay_enabled = false
+delay_seconds = 0.0
+rate_limit_enabled = false
+requests_per_minute = 60
+
+[game]
+# Если оставить пустой строкой, контроллер попробует найти игру в библиотеках Steam.
+directory = ""
+
+[providers.openai]
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+
+[providers.shared]
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+
+[models.commander]
+provider = "openai"
+model = "gpt-4.1-mini"
+fallback_models = []  
+effort = "none"
+
+[models.land]
+provider = "openai"
+model = "gpt-4.1-mini"
+fallback_models = []  
+effort = "none"
+
+[models.build]
+provider = "openai"
+model = "gpt-4.1-mini"
+fallback_models = []  
+effort = "none"
+
+[models.air]
+provider = "openai"
+model = "gpt-4.1-mini"
+fallback_models = []  
+effort = "none"
+
+[models.navy]
+provider = "openai"
+model = "gpt-4.1-mini"
+fallback_models = []  
+effort = "none"
+
+[models.fast]
+model = "gpt-4.1-mini"
+fallback_models = []  
+base_url = "https://api.openai.com/v1"
+api_key_env = "RWPILOT_FAST_API_KEY"
+enable_thinking = false

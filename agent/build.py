@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -16,8 +18,68 @@ SOURCES = ROOT / "sources.txt"
 MANIFEST = ROOT / "manifest.txt"
 CLASSES = ROOT / "classes"
 DEFAULT_GAME_DIR = Path("D:/SteamLibrary/steamapps/common/Rusted Warfare")
-DEFAULT_OUT_JAR = ROOT / "dist" / "rw-rebuild-agent.jar"
+DEFAULT_DIST = ROOT / "dist"
 AGENT_CLASS = "rw/rebuild/agent/Agent.class"
+
+
+def source_fingerprint() -> str:
+    """Hash every input that can change the produced agent JAR."""
+    inputs = [ROOT / "build.py", SOURCES, MANIFEST]
+    inputs.extend(sorted((ROOT / "src").rglob("*.java")))
+    digest = hashlib.sha256()
+    for path in inputs:
+        if not path.is_file():
+            fail(f"Missing build input: {path}")
+        digest.update(path.relative_to(ROOT).as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()[:16]
+
+
+def default_output_jar() -> Path:
+    return DEFAULT_DIST / f"rw-rebuild-agent-{source_fingerprint()}.jar"
+
+
+@contextmanager
+def exclusive_build_lock():
+    """Serialize concurrent builds because javac shares the classes staging directory."""
+    DEFAULT_DIST.mkdir(parents=True, exist_ok=True)
+    lock_path = DEFAULT_DIST / ".agent-build.lock"
+    with lock_path.open("a+b") as lock_file:
+        lock_file.seek(0, os.SEEK_END)
+        if lock_file.tell() == 0:
+            lock_file.write(b"0")
+            lock_file.flush()
+        lock_file.seek(0)
+        windows_lock = None
+        if os.name == "nt":
+            try:
+                import msvcrt
+                windows_lock = msvcrt
+            except ImportError:
+                windows_lock = None
+        if windows_lock is not None:
+            deadline = time.monotonic() + 180.0
+            while True:
+                try:
+                    windows_lock.locking(lock_file.fileno(), windows_lock.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Timed out waiting for another agent build to finish")
+                    time.sleep(0.1)
+        else:
+            import fcntl
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            lock_file.seek(0)
+            if windows_lock is not None:
+                windows_lock.locking(lock_file.fileno(), windows_lock.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def fail(message: str, code: int = 1) -> None:
@@ -133,57 +195,71 @@ def main() -> int:
         fail(f"Missing JAR manifest: {MANIFEST}")
 
     raw_out = env_path("OUT_JAR")
-    out_jar = Path(raw_out).expanduser() if raw_out else DEFAULT_OUT_JAR
+    out_jar = Path(raw_out).expanduser() if raw_out else default_output_jar()
     if not out_jar.is_absolute():
         # The old build.sh changed to agent/ before using OUT_JAR.
         out_jar = ROOT / out_jar
     out_jar = out_jar.resolve()
 
-    if CLASSES.exists():
-        shutil.rmtree(CLASSES)
-    CLASSES.mkdir(parents=True)
-    (ROOT / "logs").mkdir(exist_ok=True)
+    with exclusive_build_lock():
+        if CLASSES.exists():
+            shutil.rmtree(CLASSES)
+        CLASSES.mkdir(parents=True)
+        (ROOT / "logs").mkdir(exist_ok=True)
 
-    # Passing each path as its own subprocess argument safely handles spaces.
-    classpath = f"{game_dir / 'game-lib.jar'};{game_dir / 'libs' / '*'}"
-    run([
-        tools["javac"], "--release", "8", "-Xlint:-options",
-        "-encoding", "UTF-8", "-cp", classpath,
-        "-d", str(CLASSES), *(str(path) for _, path in sources),
-    ])
+        # Passing each path as its own subprocess argument safely handles spaces.
+        classpath = f"{game_dir / 'game-lib.jar'};{game_dir / 'libs' / '*'}"
+        run([
+            tools["javac"], "--release", "8", "-Xlint:-options",
+            "-encoding", "UTF-8", "-cp", classpath,
+            "-d", str(CLASSES), *(str(path) for _, path in sources),
+        ])
 
-    expected_classes: set[str] = set()
-    for relative, _ in sources:
-        parts = relative.parts[1:] if relative.parts and relative.parts[0].casefold() == "src" else relative.parts
-        class_relative = Path(*parts).with_suffix(".class")
-        class_file = CLASSES / class_relative
-        if not class_file.is_file() or class_file.stat().st_size == 0:
-            fail(f"Missing or empty compiled class: {class_file}")
-        expected_classes.add(class_relative.as_posix())
+        expected_classes: set[str] = set()
+        for relative, _ in sources:
+            parts = relative.parts[1:] if relative.parts and relative.parts[0].casefold() == "src" else relative.parts
+            class_relative = Path(*parts).with_suffix(".class")
+            class_file = CLASSES / class_relative
+            if not class_file.is_file() or class_file.stat().st_size == 0:
+                fail(f"Missing or empty compiled class: {class_file}")
+            expected_classes.add(class_relative.as_posix())
 
-    # Build to a temporary JAR; keep the previous output if any check fails.
-    out_jar.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".rw-agent-build-", dir=out_jar.parent) as temp:
-        staged_jar = Path(temp) / out_jar.name
-        run([tools["jar"], "cfm", str(staged_jar), str(MANIFEST), "-C", str(CLASSES), "."])
-        try:
-            listing = subprocess.run(
-                [tools["jar"], "tf", str(staged_jar)], cwd=ROOT,
-                check=True, capture_output=True, text=True, errors="replace",
-            ).stdout
-        except subprocess.CalledProcessError as exc:
-            fail(f"Could not inspect JAR (exit code {exc.returncode}).", exc.returncode)
-        jar_entries = {line.strip() for line in listing.splitlines() if line.strip()}
-        missing = expected_classes - jar_entries
-        if missing:
-            fail("JAR is missing compiled classes: " + ", ".join(sorted(missing)))
-        if AGENT_CLASS not in jar_entries:
-            fail(f"JAR is missing {AGENT_CLASS}")
-        run([tools["javap"], "-classpath", str(staged_jar), "-public", "rw.rebuild.agent.Agent"], quiet=True)
-        try:
-            os.replace(staged_jar, out_jar)
-        except OSError as exc:
-            fail(f"Cannot replace output JAR {out_jar}: {exc}")
+        # Build to a temporary JAR; keep the previous output if any check fails.
+        out_jar.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".rw-agent-build-", dir=out_jar.parent) as temp:
+            staged_jar = Path(temp) / out_jar.name
+            run([tools["jar"], "cfm", str(staged_jar), str(MANIFEST), "-C", str(CLASSES), "."])
+            try:
+                listing = subprocess.run(
+                    [tools["jar"], "tf", str(staged_jar)], cwd=ROOT,
+                    check=True, capture_output=True, text=True, errors="replace",
+                ).stdout
+            except subprocess.CalledProcessError as exc:
+                fail(f"Could not inspect JAR (exit code {exc.returncode}).", exc.returncode)
+            jar_entries = {line.strip() for line in listing.splitlines() if line.strip()}
+            missing = expected_classes - jar_entries
+            if missing:
+                fail("JAR is missing compiled classes: " + ", ".join(sorted(missing)))
+            if AGENT_CLASS not in jar_entries:
+                fail(f"JAR is missing {AGENT_CLASS}")
+            run([tools["javap"], "-classpath", str(staged_jar), "-public", "rw.rebuild.agent.Agent"], quiet=True)
+            try:
+                os.replace(staged_jar, out_jar)
+            except OSError as exc:
+                fail(f"Cannot replace output JAR {out_jar}: {exc}")
+
+        # Publish a small pointer for the next launch. The JAR itself is immutable
+        # per source fingerprint and is never replaced while a game may have it open.
+        if out_jar.parent.resolve() == DEFAULT_DIST.resolve() and out_jar.name.startswith("rw-rebuild-agent-") and out_jar.suffix.lower() == ".jar":
+            import re
+            if re.fullmatch(r"rw-rebuild-agent-[0-9a-f]{16}\.jar", out_jar.name):
+                pointer = DEFAULT_DIST / "active-agent.txt"
+                staged_pointer = pointer.with_suffix(pointer.suffix + ".tmp")
+                staged_pointer.write_text(out_jar.name + "\n", encoding="ascii")
+                try:
+                    os.replace(staged_pointer, pointer)
+                except OSError as exc:
+                    fail(f"Cannot update active agent pointer {pointer}: {exc}")
 
     print(f"{sha256(out_jar)}  {out_jar}")
     print(f"OK: {out_jar}")

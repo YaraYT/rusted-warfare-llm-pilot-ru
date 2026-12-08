@@ -19,10 +19,21 @@ class GameLink:
         port: int = 41234,
         *,
         domain_overrides: Mapping[str, str] | None = None,
+        allow_multiplayer: bool | None = None,
     ) -> None:
         self.host = host
         self.port = port
         self.domain_overrides = dict(domain_overrides or {})
+        self.expected_multiplayer = allow_multiplayer
+        self.multiplayer_allowed: bool | None = None
+        self.control_context: dict[str, Any] = {
+            "status": "waiting",
+            "source": "local_player",
+            "role": "unknown",
+            "team_id": None,
+            "reason": "awaiting_match",
+            "message": "Ожидается подтверждение локального игрока игры.",
+        }
         self.observations = ObservationStore()
         self.map_data: dict[str, Any] | None = None
         self.menu_background = False
@@ -38,6 +49,10 @@ class GameLink:
         self._match_id: str | None = None
         self._map_hash: str | None = None
         self._map_version = 0
+
+    @property
+    def connected(self) -> bool:
+        return self._socket is not None and not self._closed
 
     @property
     def match_id(self) -> str | None:
@@ -64,11 +79,20 @@ class GameLink:
             hello = json.loads(line)
             if (
                 hello.get("type") != "hello"
-                or hello.get("protocol") != 1
+                or hello.get("protocol") != 2
                 or hello.get("time_unit") != "game_seconds"
                 or hello.get("coordinate_unit") != "grid"
+                or (self.expected_multiplayer is not None and not isinstance(hello.get("multiplayer_allowed"), bool))
             ):
                 raise RuntimeError("refusing to connect to an old or incompatible agent")
+            self.multiplayer_allowed = hello.get("multiplayer_allowed")
+            if self.expected_multiplayer is not None and self.multiplayer_allowed != self.expected_multiplayer:
+                expected = "разрешён" if self.expected_multiplayer else "запрещён"
+                actual = "разрешён" if self.multiplayer_allowed else "запрещён"
+                raise RuntimeError(
+                    f"режим мультиплеера агента ({actual}) не совпадает с конфигурацией ({expected}). "
+                    "Полностью закройте Rusted Warfare и запустите контроллер заново, чтобы внедрить агент с нужным разрешением."
+                )
             sock.settimeout(None)
             self._closed = False
         except Exception:
@@ -84,6 +108,11 @@ class GameLink:
             raise RuntimeError("game link is not connected")
         if not self._match_id:
             raise RuntimeError("no active match")
+        context = self.control_context
+        if context.get("status") != "active" or context.get("match_id") != self._match_id:
+            raise RuntimeError("game commands are blocked until the local-player identity is confirmed")
+        if context.get("team_id") is None:
+            raise RuntimeError("game commands are blocked because the local-player team is unknown")
         payload = self._command_payload(command)
         line = json.dumps({
             "type": "command",
@@ -149,6 +178,7 @@ class GameLink:
             if not self._closed:
                 self._error(f"game_link_closed: {exc}")
         finally:
+            self._closed = True
             with self._condition:
                 self._condition.notify_all()
 
@@ -156,6 +186,17 @@ class GameLink:
         kind = message.get("type")
         if kind == "match":
             self._match_id = _required_string(message, "match_id")
+            self.observations.clear()
+            self.control_context = {
+                "status": "waiting",
+                "source": "local_player",
+                "role": "unknown",
+                "team_id": None,
+                "reason": "awaiting_local_player",
+                "message": "Матч начался; ожидается подтверждение локального игрока.",
+            }
+        elif kind == "control_context":
+            self._accept_control_context(message)
         elif kind == "map":
             if message.get("complete") is True:
                 self._accept_map(message)
@@ -171,6 +212,45 @@ class GameLink:
             return
         with self._condition:
             self._condition.notify_all()
+
+    def _accept_control_context(self, message: dict[str, Any]) -> None:
+        status = message.get("status")
+        if status not in {"active", "blocked", "waiting"}:
+            raise ValueError("invalid local-player control status")
+        if message.get("source") != "local_player":
+            raise ValueError("unsupported control identity source")
+        role = message.get("role") or "unknown"
+        if role not in {"singleplayer", "host", "client", "local_player", "server", "unknown"}:
+            raise ValueError("invalid local-player role")
+        team_id = message.get("team_id")
+        if team_id is not None and (type(team_id) is not int or team_id < 0):
+            raise ValueError("team_id must be a non-negative integer or null")
+        match_id = message.get("match_id")
+        if match_id is not None and (not isinstance(match_id, str) or not match_id):
+            raise ValueError("match_id must be a non-empty string or null")
+        if status == "active" and (team_id is None or match_id is None):
+            raise ValueError("active local-player context requires team_id and match_id")
+        if self._match_id is not None and match_id is not None and match_id != self._match_id:
+            raise ValueError("control context belongs to a different match")
+        if self._match_id is None and match_id is not None:
+            self._match_id = match_id
+        reason = message.get("reason")
+        if reason is not None and (not isinstance(reason, str) or len(reason) > 160):
+            raise ValueError("invalid control-context reason")
+        detail = message.get("message")
+        if not isinstance(detail, str) or len(detail) > 1000:
+            raise ValueError("invalid control-context message")
+        self.control_context = {
+            "status": status,
+            "source": "local_player",
+            "role": role,
+            "team_id": team_id,
+            "match_id": match_id,
+            "reason": reason,
+            "message": detail,
+        }
+        if status != "active":
+            self.observations.clear()
 
     def _accept_map(self, message: dict[str, Any]) -> None:
         path = str(message.get("path") or "").replace("\\", "/").lower()
@@ -194,22 +274,63 @@ class GameLink:
             self._map_version += 1
         self.map_data = message
 
+    def _block_untrusted_snapshot(self, reason: str) -> None:
+        self.observations.clear()
+        self.control_context = {
+            **self.control_context,
+            "status": "blocked",
+            "reason": "snapshot_identity_mismatch",
+            "message": "Снимок не совпадает с подтверждённым локальным игроком; наблюдения очищены до нового подтверждения агента.",
+        }
+        raise ValueError(reason)
+
     def _accept_snapshot(self, message: dict[str, Any]) -> None:
         if self.menu_background:
             return
         if self._map_version == 0:
             raise ValueError("snapshot arrived before a complete map")
-        self._match_id = _required_string(message, "match_id")
-        team = message.get("team") or {}
+        snapshot_match_id = _required_string(message, "match_id")
+        context = self.control_context
+        if context.get("status") == "blocked":
+            self.observations.clear()
+            return
+        if context.get("status") != "active":
+            self.observations.clear()
+            raise ValueError("snapshot arrived without an active local-player binding")
+        if context.get("match_id") != snapshot_match_id:
+            self._block_untrusted_snapshot("snapshot match does not match the confirmed local-player context")
+        if self._match_id is not None and snapshot_match_id != self._match_id:
+            self._block_untrusted_snapshot("snapshot belongs to a different active match")
+        team = message.get("team")
+        if not isinstance(team, dict):
+            self._block_untrusted_snapshot("snapshot is missing local-player team data")
+        try:
+            team_id = _integer(team, "id", minimum=0)
+        except (ValueError, TypeError):
+            self._block_untrusted_snapshot("snapshot has an invalid local-player team id")
+            raise AssertionError("unreachable")
+        if team_id != context.get("team_id"):
+            self._block_untrusted_snapshot("snapshot team does not match the confirmed local player")
+        own_payload = _unit_array(message, "own")
+        for raw_unit in own_payload:
+            try:
+                owner_id = _integer(raw_unit, "team", minimum=0) if isinstance(raw_unit, dict) else None
+            except (ValueError, TypeError):
+                owner_id = None
+            if owner_id != team_id:
+                self._block_untrusted_snapshot("own unit is not owned by the confirmed local player")
+        self._match_id = snapshot_match_id
         observation = Observation(
             match_id=self._match_id,
             seq=_integer(message, "seq"),
             game_s=_integer(message, "game_s"),
             map_version=self._map_version,
-            own=tuple(self._unit(value) for value in _unit_array(message, "own")),
+            own=tuple(self._unit(value) for value in own_payload),
             enemies=tuple(self._unit(value) for value in _unit_array(message, "visible_enemies")),
             funds=_number(team, "funds", default=0),
             income=_number(team, "income", default=None),
+            team_id=team_id,
+            allies=tuple(self._unit(value) for value in _optional_unit_array(message, "allies")),
         )
         self.observations.ingest(observation)
 
@@ -331,6 +452,12 @@ def _number(value: Mapping[str, Any], key: str, default: Any) -> Any:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise ValueError(f"{key} must be numeric")
     return int(round(raw))
+
+
+def _optional_unit_array(message: Mapping[str, Any], key: str) -> list[Any]:
+    if key not in message:
+        return []
+    return _unit_array(message, key)
 
 
 def _unit_array(message: Mapping[str, Any], key: str) -> list[Any]:

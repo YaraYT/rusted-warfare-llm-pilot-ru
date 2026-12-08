@@ -17,6 +17,7 @@ from bridge.rts.fast import (
     FastRequest,
     FastServiceError,
     QWEN_MODEL_ID,
+    DEFAULT_FAST_MODEL_ID,
     SiliconFlowTransport,
 )
 
@@ -84,8 +85,8 @@ class FastSelectionTests(unittest.TestCase):
         self.assertEqual(decision.option_id, "A")
         self.assertIsNone(decision.reason)
         payload, timeout_s = transport.calls[0]
-        self.assertEqual(payload["model"], QWEN_MODEL_ID)
-        self.assertFalse(payload["enable_thinking"])
+        self.assertEqual(payload["model"], DEFAULT_FAST_MODEL_ID)
+        self.assertNotIn("enable_thinking", payload)
         self.assertFalse(payload["stream"])
         self.assertLessEqual(payload["max_tokens"], 24)
         self.assertEqual(timeout_s, 8)
@@ -154,7 +155,7 @@ class FastFailureTests(unittest.TestCase):
                 self.assertEqual(decision.outcome, "maintained")
                 self.assertEqual(reports[-1].reason, reason)
                 self.assertEqual(len(transport.calls), 1)
-                self.assertEqual(transport.calls[0][0]["model"], QWEN_MODEL_ID)
+                self.assertEqual(transport.calls[0][0]["model"], DEFAULT_FAST_MODEL_ID)
 
     def test_wall_clock_timeout_ignores_late_valid_answer(self):
         times = iter((0.0, 9.0))
@@ -230,18 +231,20 @@ class FastFailureTests(unittest.TestCase):
                 self.assertEqual(decision.reason, "invalid_command")
                 self.assertIs(decision.command, self.previous)
 
-    def test_deepseek_is_never_an_automatic_failure_fallback(self):
-        self.assertEqual(
-            DEEPSEEK_MANUAL_BACKUP, "deepseek-ai/DeepSeek-V3.1-Terminus",
-        )
-        with self.assertRaises(ValueError):
-            FastLayer(FakeTransport("A"), model_id=DEEPSEEK_MANUAL_BACKUP)
+    def test_any_openai_compatible_model_id_is_allowed_without_vendor_gate(self):
+        transport = FakeTransport("A")
+        layer = FastLayer(transport, model_id=DEEPSEEK_MANUAL_BACKUP)
+        decision = layer.decide(request(*self.options), self.previous)
+        self.assertEqual(transport.calls[0][0]["model"], DEEPSEEK_MANUAL_BACKUP)
+        self.assertEqual(decision.report.model_id, DEEPSEEK_MANUAL_BACKUP)
+
+    def test_transport_failure_still_uses_safe_previous_command_fallback(self):
         transport = FakeTransport(RuntimeError("offline"))
         decision = FastLayer(transport).decide(request(*self.options), self.previous)
         self.assertEqual(decision.reason, "service_error")
         self.assertEqual(len(transport.calls), 1)
-        self.assertEqual(transport.calls[0][0]["model"], QWEN_MODEL_ID)
-        self.assertEqual(decision.report.model_id, QWEN_MODEL_ID)
+        self.assertEqual(transport.calls[0][0]["model"], DEFAULT_FAST_MODEL_ID)
+        self.assertEqual(decision.report.model_id, DEFAULT_FAST_MODEL_ID)
 
 
 class FakeResponse:

@@ -10,11 +10,14 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Protocol
 
 from bridge.rts.contracts import Command, Role
+from bridge.rts.model_rotation import ModelRotation, normalize_models, retryable_model_http_error
 
 
-QWEN_MODEL_ID = "Qwen/Qwen3.5-27B"
-DEEPSEEK_MANUAL_BACKUP = "deepseek-ai/DeepSeek-V3.1-Terminus"
-SILICONFLOW_URL = "https://api.siliconflow.cn/v1/chat/completions"
+DEFAULT_FAST_MODEL_ID = "gpt-4.1-mini"
+QWEN_MODEL_ID = "Qwen/Qwen3.5-27B"  # legacy preset constant; not an allow-listed model
+DEEPSEEK_MANUAL_BACKUP = "deepseek-ai/DeepSeek-V3.1-Terminus"  # legacy model-id constant only
+OPENAI_COMPATIBLE_URL = "https://api.openai.com/v1"
+SILICONFLOW_URL = "https://api.siliconflow.cn/v1/chat/completions"  # legacy endpoint constant
 
 
 class FastError(RuntimeError):
@@ -33,49 +36,95 @@ class FastTransport(Protocol):
     def complete(self, payload: Mapping[str, Any], timeout_s: float) -> str: ...
 
 
-class SiliconFlowTransport:
+class OpenAICompatibleTransport:
     def __init__(
         self,
-        base_url: str = SILICONFLOW_URL,
+        base_url: str = OPENAI_COMPATIBLE_URL,
         environ: Mapping[str, str] | None = None,
         opener: Callable[..., Any] | None = None,
+        api_key_env: str = "RWPILOT_FAST_API_KEY",
+        throttle: Any = None,
+        model_ids: tuple[str, ...] | list[str] = (),
     ) -> None:
         self.base_url = base_url
+        self.api_key_env = api_key_env
         self._environ = os.environ if environ is None else environ
         self._opener = urllib.request.urlopen if opener is None else opener
+        self._throttle = throttle
+        configured_models = normalize_models(str(model_ids[0]), model_ids[1:]) if model_ids else ()
+        self._model_rotation = ModelRotation(configured_models) if configured_models else None
+        self.last_model_id: str | None = None
+
+    def set_model_candidates(self, model_ids: tuple[str, ...] | list[str]) -> None:
+        self._model_rotation = ModelRotation(model_ids)
+
+    def model_rotation_status(self) -> dict:
+        return self._model_rotation.snapshot() if self._model_rotation is not None else {}
 
     def complete(self, payload: Mapping[str, Any], timeout_s: float) -> str:
-        api_key = self._environ.get("SILICONFLOW_API_KEY")
+        api_key = self._environ.get(self.api_key_env)
         if not api_key:
-            raise FastConfigurationError("SILICONFLOW_API_KEY is required")
-        request = urllib.request.Request(
-            self.base_url,
-            data=json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            },
-            method="POST",
-        )
-        try:
-            with self._opener(request, timeout=timeout_s) as response:
-                raw = response.read(65537)
-        except TimeoutError:
-            raise
-        except urllib.error.HTTPError as exc:
-            raise FastServiceError(f"SiliconFlow returned HTTP {exc.code}") from None
-        except (urllib.error.URLError, OSError):
-            raise FastServiceError("SiliconFlow request failed") from None
+            raise FastConfigurationError(f"{self.api_key_env} is required")
+        endpoint = self.base_url.rstrip("/")
+        if not endpoint.endswith("/chat/completions"):
+            endpoint += "/chat/completions"
+        raw = None
+        selected_model = str(payload.get("model", ""))
+        # A concurrent web-panel update installs a new rotation object. Keep
+        # this request on the generation it started with.
+        rotation = self._model_rotation
+        candidates = rotation.candidates() if rotation is not None else (selected_model,)
+        last_retryable: FastServiceError | None = None
+        for candidate in candidates:
+            request_payload = dict(payload)
+            request_payload["model"] = candidate
+            request = urllib.request.Request(
+                endpoint,
+                data=json.dumps(request_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                method="POST",
+            )
+            try:
+                if self._throttle is not None:
+                    self._throttle.wait_turn()
+                with self._opener(request, timeout=timeout_s) as response:
+                    raw = response.read(65537)
+                selected_model = candidate
+                if rotation is not None:
+                    rotation.succeeded(candidate)
+                break
+            except TimeoutError:
+                raise
+            except urllib.error.HTTPError as exc:
+                try:
+                    error_body = exc.read(8192).decode("utf-8", errors="replace")
+                except Exception:
+                    error_body = ""
+                if rotation is not None and retryable_model_http_error(exc.code, error_body):
+                    rotation.failed(candidate, f"HTTP {exc.code}")
+                    last_retryable = FastServiceError(f"Provider model unavailable (HTTP {exc.code})")
+                    continue
+                raise FastServiceError(f"Provider returned HTTP {exc.code}") from None
+            except (urllib.error.URLError, OSError):
+                raise FastServiceError("OpenAI-compatible provider request failed") from None
+        if raw is None:
+            if last_retryable is not None:
+                raise last_retryable
+            raise FastServiceError("No model candidate returned a response")
+        self.last_model_id = selected_model
         if len(raw) > 65536:
-            raise FastServiceError("SiliconFlow response was too large")
+            raise FastServiceError("Provider response was too large")
         try:
             body = json.loads(raw.decode("utf-8"))
             content = body["choices"][0]["message"]["content"]
         except (ValueError, KeyError, IndexError, TypeError, UnicodeError):
-            raise FastServiceError("SiliconFlow returned an invalid response") from None
+            raise FastServiceError("Provider returned an invalid OpenAI-compatible response") from None
         if not isinstance(content, str):
-            raise FastServiceError("SiliconFlow returned non-text content")
+            raise FastServiceError("Provider returned non-text content")
         return content
 
 
@@ -148,23 +197,32 @@ class FastLayer:
         transport: FastTransport | None = None,
         reporter: Callable[[FastReport], None] | None = None,
         timeout_s: float = 8.0,
-        model_id: str = QWEN_MODEL_ID,
-        manual_backup_authorized: bool = False,
+        model_id: str = DEFAULT_FAST_MODEL_ID,
         monotonic: Callable[[], float] = time.monotonic,
         game_clock: Callable[[], int] | None = None,
     ) -> None:
         if timeout_s <= 0:
             raise ValueError("timeout must be positive")
-        if model_id != QWEN_MODEL_ID and not (
-            model_id == DEEPSEEK_MANUAL_BACKUP and manual_backup_authorized
-        ):
-            raise ValueError("DeepSeek requires explicit human backup authorization")
+        if not isinstance(model_id, str) or not model_id.strip():
+            raise ValueError("fast model id must be a non-empty string")
+        # Model identifiers are provider-defined. The transport is OpenAI-compatible,
+        # so the bridge must not maintain a vendor/model allow-list here.
         self.transport = transport
         self.reporter = reporter
         self.timeout_s = timeout_s
         self.model_id = model_id
+        self._current_model_id = model_id
         self._monotonic = monotonic
         self._game_clock = game_clock
+
+    def set_model_candidates(self, model_ids: tuple[str, ...] | list[str]) -> None:
+        candidates = normalize_models(str(model_ids[0]), model_ids[1:])
+        self.model_id = candidates[0]
+        if self.transport is not None:
+            setter = getattr(self.transport, "set_model_candidates", None)
+            if callable(setter):
+                setter(candidates)
+        self._current_model_id = candidates[0]
 
     def decide(
         self,
@@ -175,8 +233,9 @@ class FastLayer:
         if self._now(request) > request.valid_until_s:
             return self._fallback(request, previous_command, "expired")
         try:
-            transport = self.transport or SiliconFlowTransport()
+            transport = self.transport or OpenAICompatibleTransport()
             text = transport.complete(self._payload(request), self.timeout_s)
+            self._current_model_id = getattr(transport, "last_model_id", None) or self.model_id
         except TimeoutError:
             return self._fallback(request, previous_command, "timeout")
         except FastConfigurationError:
@@ -215,7 +274,6 @@ class FastLayer:
         return {
             "model": self.model_id,
             "stream": False,
-            "enable_thinking": False,
             "max_tokens": 24,
             "temperature": 0,
             "messages": [
@@ -243,13 +301,13 @@ class FastLayer:
         outcome = "maintained" if previous is not None else "no_valid_command"
         return self._emit(FastDecision(
             previous,
-            FastReport(outcome, reason, game_s, self.model_id),
+            FastReport(outcome, reason, game_s, self._current_model_id),
         ))
 
     def _selected(self, option_id: str, command: Command | None, game_s: int) -> FastDecision:
         return self._emit(FastDecision(
             command,
-            FastReport("selected", None, game_s, self.model_id, option_id),
+            FastReport("selected", None, game_s, self._current_model_id, option_id),
         ))
 
     def _emit(self, decision: FastDecision) -> FastDecision:
@@ -339,3 +397,10 @@ class FastLayer:
         if forbidden_payload.intersection(payload):
             return "invalid_command"
         return None
+
+
+class SiliconFlowTransport(OpenAICompatibleTransport):
+    """Backward-compatible alias for old configs; new code should use OpenAICompatibleTransport."""
+
+    def __init__(self, *args: Any, base_url: str = "https://api.siliconflow.cn/v1", api_key_env: str = "SILICONFLOW_API_KEY", **kwargs: Any) -> None:
+        super().__init__(*args, base_url=base_url, api_key_env=api_key_env, **kwargs)

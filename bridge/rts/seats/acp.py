@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from bridge.rts.seats.config import SeatConfig
+from bridge.rts.seats.protocol import SeatReply
 
 
 class ACPError(RuntimeError):
@@ -394,13 +395,6 @@ class ACPClient:
         if not isinstance(options, list) or not all(isinstance(option, dict) for option in options):
             raise ACPConfigurationError("Kimi Code ACP returned no usable configOptions")
         return options
-
-
-@dataclass(frozen=True, slots=True)
-class SeatReply:
-    session_id: str
-    text: str
-    stop_reason: str
 
 
 class ACPSeat:

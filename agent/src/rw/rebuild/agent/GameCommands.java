@@ -1,5 +1,6 @@
 package rw.rebuild.agent;
 
+import com.corrodinggames.rts.game.n;
 import com.corrodinggames.rts.game.units.am;
 import com.corrodinggames.rts.game.units.as;
 import com.corrodinggames.rts.game.units.au;
@@ -93,6 +94,13 @@ final class GameCommands {
             String receiptMatch = request.matchId == null ? line.matchId : request.matchId;
             runtime.receipt(request, engine, "failed", 0,
                 line.matchId == null ? "no_active_match_at_read" : "match_changed", null, receiptMatch);
+            return;
+        }
+        if (runtime.controlTeam(engine) == null) {
+            Map<String, Object> detail = new LinkedHashMap<String, Object>();
+            detail.put("reason", runtime.controlReason() == null
+                ? "local_player_context_invalid" : runtime.controlReason());
+            fail(request, engine, "local_player_context_invalid", detail);
             return;
         }
         if (!requestIds.add(request.requestId)) {
@@ -190,7 +198,7 @@ final class GameCommands {
         float worldX = StateSnapshots.worldX(engine, grid[0]);
         float worldY = StateSnapshots.worldY(engine, grid[1]);
         try {
-            e command = engine.cf.b(engine.bs);
+            e command = engine.cf.b(controlTeam(engine));
             for (y unit : units) {
                 command.a(unit);
             }
@@ -238,7 +246,7 @@ final class GameCommands {
         float worldY = StateSnapshots.worldY(engine, centerY);
         Set<Long> before = buildingsAt(engine, centerX, centerY);
         try {
-            e command = engine.cf.b(engine.bs);
+            e command = engine.cf.b(controlTeam(engine));
             for (y builder : builders) {
                 command.a(builder);
             }
@@ -269,7 +277,7 @@ final class GameCommands {
         }
         int before = actionCount(factory, action);
         try {
-            e command = engine.cf.b(engine.bs);
+            e command = engine.cf.b(controlTeam(engine));
             command.a(factory);
             setAction(command, action);
             List<Long> ids = new ArrayList<Long>();
@@ -310,7 +318,7 @@ final class GameCommands {
         }
         int before = actionCount(target, action);
         try {
-            e command = engine.cf.b(engine.bs);
+            e command = engine.cf.b(controlTeam(engine));
             command.a(target);
             setAction(command, action);
             List<Long> ids = new ArrayList<Long>();
@@ -407,7 +415,7 @@ final class GameCommands {
         boolean build = "build".equals(item.request.verb);
         for (Long id : item.unitIds) {
             am unit = w.a(id.longValue(), false);
-            if (!(unit instanceof y) || unit.bV || unit.ej || unit.bX != engine.bs) {
+            if (!(unit instanceof y) || unit.bV || unit.ej || unit.bX != runtime.controlTeam(engine)) {
                 invalidIds.add(id);
                 continue;
             }
@@ -543,7 +551,7 @@ final class GameCommands {
                 continue;
             }
             am unit = (am) candidate;
-            if (unit.bV || unit.ej || unit.bX != engine.bs || item.buildingsBefore.contains(unit.eh)
+            if (unit.bV || unit.ej || unit.bX != runtime.controlTeam(engine) || item.buildingsBefore.contains(unit.eh)
                 || unit.r() != item.buildType) {
                 continue;
             }
@@ -600,9 +608,18 @@ final class GameCommands {
         return GameReflect.action(unit, id);
     }
 
+    private n controlTeam(l engine) {
+        n team = runtime.controlTeam(engine);
+        if (team == null) {
+            throw new IllegalArgumentException("local player context is not valid");
+        }
+        return team;
+    }
+
     private y ownOrderable(l engine, long id, boolean mustBeDelegated) {
+        n team = runtime.controlTeam(engine);
         am unit = w.a(id, false);
-        if (!(unit instanceof y) || unit.bV || unit.ej || unit.bX != engine.bs) {
+        if (team == null || !(unit instanceof y) || unit.bV || unit.ej || unit.bX != team) {
             throw new IllegalArgumentException("unit is missing, dead, not orderable, or not ours: " + id);
         }
         if (mustBeDelegated && !delegated.contains(Long.valueOf(id))) {

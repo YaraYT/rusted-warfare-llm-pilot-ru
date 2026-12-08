@@ -7,7 +7,11 @@ for %%I in ("%ROOT%") do set "ROOT=%%~fI"
 
 set "GAME_DIR=E:\Games\Rusted Warfare"
 set "AGENT_DIR=%ROOT%\agent"
-set "AGENT_JAR=%AGENT_DIR%\dist\rw-rebuild-agent.jar"
+set "AGENT_JAR_NAME="
+if exist "%AGENT_DIR%\dist\active-agent.txt" set /p "AGENT_JAR_NAME="<"%AGENT_DIR%\dist\active-agent.txt"
+set "AGENT_JAR="
+if defined AGENT_JAR_NAME if exist "%AGENT_DIR%\dist\%AGENT_JAR_NAME%" set "AGENT_JAR=%AGENT_DIR%\dist\%AGENT_JAR_NAME%"
+if not defined AGENT_JAR set "AGENT_JAR=%AGENT_DIR%\dist\rw-rebuild-agent.jar"
 set "AGENT_LOG=%AGENT_DIR%\logs\rw-rebuild-agent.log"
 
 set "AGENT_OPTIONS=log=%AGENT_LOG%,port=41234"
@@ -37,6 +41,10 @@ if not exist "%AGENT_JAR%" (
     echo [ERROR] Agent build failed.
     exit /b 1
   )
+
+  set "AGENT_JAR_NAME="
+  if exist "%AGENT_DIR%\dist\active-agent.txt" set /p "AGENT_JAR_NAME="<"%AGENT_DIR%\dist\active-agent.txt"
+  if defined AGENT_JAR_NAME if exist "%AGENT_DIR%\dist\%AGENT_JAR_NAME%" set "AGENT_JAR=%AGENT_DIR%\dist\%AGENT_JAR_NAME%"
 )
 
 if not exist "%AGENT_JAR%" (
