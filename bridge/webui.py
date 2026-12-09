@@ -159,7 +159,32 @@ class Controller:
 
 
 CONTROLLER = Controller()
+RUNTIME_ENDPOINT = LOG_DIR / "runtime-endpoint.json"
 AGENT_BUILD_LOCK = threading.Lock()
+
+
+def runtime_debug_base_url(
+    controller_status: dict | None = None, endpoint_path: Path | None = None
+) -> str | None:
+    """Resolve the debug API only when its endpoint belongs to our child process."""
+    status = controller_status if controller_status is not None else CONTROLLER.status()
+    if not isinstance(status, dict) or status.get("running") is not True:
+        return None
+    pid = status.get("pid")
+    if type(pid) is not int or pid <= 0:
+        return None
+    source = endpoint_path or RUNTIME_ENDPOINT
+    try:
+        endpoint = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(endpoint, dict) or endpoint.get("pid") != pid:
+        return None
+    host = endpoint.get("host")
+    port = endpoint.get("port")
+    if host != "127.0.0.1" or type(port) is not int or not 1 <= port <= 65535:
+        return None
+    return f"http://{host}:{port}"
 
 
 def _atomic_text(path: Path, content: str) -> None:
@@ -687,7 +712,10 @@ class Handler(BaseHTTPRequestHandler):
             import urllib.request
             upstream_path = "/api/summary" if path == "/api/runtime" else "/api/events?limit=100"
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:8322{upstream_path}", timeout=0.5) as response:
+                base_url = runtime_debug_base_url()
+                if base_url is None:
+                    raise OSError("Runtime debug endpoint is unavailable")
+                with urllib.request.urlopen(f"{base_url}{upstream_path}", timeout=0.5) as response:
                     payload = json.loads(response.read(2_000_000).decode("utf-8"))
                 if path == "/api/runtime":
                     self._json(200, {"available": True, "summary": payload})
@@ -772,8 +800,12 @@ class Handler(BaseHTTPRequestHandler):
                     "/api/runtime/ai/restart": ("ai-restart", {}),
                     "/api/runtime/model-rotation": ("model-rotation", body),
                 }[path]
+                base_url = runtime_debug_base_url()
+                if base_url is None:
+                    self._json(409, {"error": "Runtime недоступен. Сначала запустите контроллер."})
+                    return
                 request = urllib.request.Request(
-                    "http://127.0.0.1:8322/api/control/" + operation[0],
+                    base_url + "/api/control/" + operation[0],
                     data=json.dumps(operation[1]).encode("utf-8"),
                     headers={"Content-Type": "application/json", "Accept": "application/json"},
                     method="POST",

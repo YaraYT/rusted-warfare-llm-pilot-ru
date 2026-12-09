@@ -23,7 +23,7 @@ _INLINE_SECRET = re.compile(
 def _safe(value: Any, *, key: str = "", depth: int = 0) -> Any:
     if _SECRET_KEYS.search(key):
         return "[скрыто]"
-    if depth > 5:
+    if depth > 8:
         return "[ограниченная глубина]"
     if isinstance(value, str):
         if value.startswith("data:image/"):
@@ -87,6 +87,42 @@ class ModelEventJournal:
                 else:
                     append_jsonl(self.path, item)
         return dict(item)
+
+    def stats(self) -> dict[str, Any]:
+        """Return counters for provider attempts represented in the retained event window."""
+        with self._lock:
+            events = list(self._events)
+        attempts = 0
+        failures = 0
+        responses = 0
+        failures_by_role: dict[str, int] = {}
+        failures_by_model: dict[str, int] = {}
+        attempts_by_role: dict[str, int] = {}
+        attempts_by_model: dict[str, int] = {}
+        for event in events:
+            phase = event.get("phase")
+            role = str(event.get("role") or "unknown")
+            model = str(event.get("model") or "unknown")
+            if phase == "request_sent":
+                attempts += 1
+                attempts_by_role[role] = attempts_by_role.get(role, 0) + 1
+                attempts_by_model[model] = attempts_by_model.get(model, 0) + 1
+            elif phase in {"request_failed", "response_invalid"}:
+                failures += 1
+                failures_by_role[role] = failures_by_role.get(role, 0) + 1
+                failures_by_model[model] = failures_by_model.get(model, 0) + 1
+            elif phase == "response_received":
+                responses += 1
+        return {
+            "window_events": len(events),
+            "sent_attempts": attempts,
+            "failed_requests": failures,
+            "received_responses": responses,
+            "failures_by_role": failures_by_role,
+            "failures_by_model": failures_by_model,
+            "attempts_by_role": attempts_by_role,
+            "attempts_by_model": attempts_by_model,
+        }
 
     def recent(self, limit: int = 100) -> list[dict[str, Any]]:
         if type(limit) is not int or not 1 <= limit <= 300:

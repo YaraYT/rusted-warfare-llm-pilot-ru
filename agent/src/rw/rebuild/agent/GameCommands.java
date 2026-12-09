@@ -70,6 +70,10 @@ final class GameCommands {
         return delegated;
     }
 
+    int pendingCount() {
+        return pending.size();
+    }
+
     void reset(l engine, String reason) {
         for (Pending item : pending) {
             Map<String, Object> detail = pendingDetail(item);

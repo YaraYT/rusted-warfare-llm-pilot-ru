@@ -3,10 +3,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import queue
+import random
 import threading
 import time
 import uuid
+from functools import lru_cache
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,7 +45,10 @@ from .predicates import PREDICATE_GUIDE, SUPPORTED_PREDICATES, PredicateEvaluato
 from .production import ProductionManager, ProductionResult, ReconcileReport
 from .roster import Assignment, Roster
 from .seats.protocol import SeatReply, SLOW_ROLES
-from .seats.openai import OpenAICompatibleSeat, OpenAISeatConfig
+from .seats.openai import (
+    InvalidModelResponseError, ModelUnavailableError, OpenAICompatibleSeat,
+    OpenAISeatConfig, ProviderRejectedRequest, TransientTransportError,
+)
 from .request_throttle import RequestThrottle
 from .tasks import TaskError, TaskLoadReport, TaskManager, TaskTickReport
 from .work_orders import WorkOrderManager, WorkOrderResult
@@ -50,6 +56,12 @@ from .work_orders import WorkOrderManager, WorkOrderResult
 
 _MIDDLE_ROLES = {Role.LAND, Role.BUILD, Role.AIR, Role.NAVY}
 _TERMINAL_TASKS = {TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.CANCELLED}
+
+
+def _squad_order_key(squad_id: str) -> tuple[str, int, str]:
+    split = len(squad_id.rstrip("0123456789"))
+    prefix, suffix = squad_id[:split], squad_id[split:]
+    return prefix, int(suffix) if suffix.isdigit() else -1, squad_id
 
 
 class Seat(Protocol):
@@ -81,6 +93,9 @@ class SeatRequest:
     base_seq: int
     game_s: int
     valid_until_s: int
+    signature: str = ""
+    role_instruction: str = ""
+    context_counts: Mapping[str, int] = field(default_factory=dict)
     image_data_url: str | None = None
     image_metadata: Mapping[str, Any] | None = None
 
@@ -171,6 +186,8 @@ class SeatFanout:
         parallelism_enabled: bool = False,
         max_parallel_requests: int = 1,
         on_slot_available: Callable[[], Any] | None = None,
+        on_success: Callable[[SeatRequest], Any] | None = None,
+        on_request_failed: Callable[[SeatRequest, Exception], float | None] | None = None,
     ) -> None:
         if not seats or not set(seats) <= set(SLOW_ROLES):
             raise ValueError("fanout requires one or more selected independent slow seats")
@@ -193,6 +210,8 @@ class SeatFanout:
         self._parallelism_enabled = bool(parallelism_enabled)
         self._max_parallel_requests = max_parallel_requests
         self._on_slot_available = on_slot_available
+        self._on_success = on_success
+        self._on_request_failed = on_request_failed
         self._schedule_lock = threading.RLock()
         self._started = False
         self._enabled = True
@@ -306,6 +325,18 @@ class SeatFanout:
                 lane.restart_requested = False
                 lane.status.pending = False
                 lane.condition.notify_all()
+        # Notify cancellable adapters before waiting for workers. In particular,
+        # an OpenAI seat must not start another HTTP round/tool action after a
+        # currently blocked urllib read returns.
+        for lane in self._lanes.values():
+            with lane.condition:
+                in_flight = lane.status.in_flight
+            cancel = getattr(lane.seat, "cancel", None)
+            if in_flight and callable(cancel):
+                try:
+                    cancel()
+                except Exception:
+                    pass
         deadline = time.monotonic() + timeout_s
         for lane in self._lanes.values():
             if lane.thread is not None:
@@ -392,6 +423,8 @@ class SeatFanout:
                             "observation_seq": request.base_seq,
                             "game_s": request.game_s,
                             "valid_until_s": request.valid_until_s,
+                            "role_instruction": request.role_instruction,
+                            "context_counts": dict(request.context_counts),
                         },
                         image_data_url=request.image_data_url,
                         image_metadata=dict(request.image_metadata or {}),
@@ -426,6 +459,8 @@ class SeatFanout:
                     continue
                 if self._on_reply is not None:
                     self._on_reply(request.role, reply)
+                if self._on_success is not None:
+                    self._on_success(request)
                 with lane.condition:
                     lane.status.completed += 1
                     lane.status.last_reply = reply.text[-4000:]
@@ -444,10 +479,30 @@ class SeatFanout:
                         lane.status.failed += 1
                         lane.status.last_error = f"{type(exc).__name__}: {exc}"
                 self._mark(attempt, "discarded" if stale else "failed", mark_time)
-                self._notify_slot_available(lane)
                 if not stale:
-                    with lane.condition:
-                        lane.condition.wait(timeout=min(self._cadence_s, 1.0))
+                    retry_delay = 0.0
+                    if self._on_request_failed is not None:
+                        try:
+                            retry_delay = max(0.0, float(self._on_request_failed(request, exc) or 0.0))
+                        except Exception as callback_error:
+                            with lane.condition:
+                                lane.status.last_error = (
+                                    f"retry callback: {type(callback_error).__name__}: {callback_error}"
+                                )
+                            retry_delay = min(self._cadence_s, 1.0)
+                    self._wait_before_retry(lane, retry_delay)
+                self._notify_slot_available(lane)
+
+    def _wait_before_retry(self, lane: _SeatLane, delay_s: float) -> None:
+        if delay_s <= 0:
+            return
+        deadline = time.monotonic() + delay_s
+        with lane.condition:
+            while not lane.stop and self._enabled and lane.status.started and not lane.restart_requested:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                lane.condition.wait(timeout=remaining)
 
     def _notify_slot_available(self, lane: _SeatLane) -> None:
         if self._on_slot_available is None:
@@ -544,7 +599,10 @@ class RTSRuntime:
         self._file_fingerprints: dict[Path, str] = {}
         self._unknown_reported: set[tuple[str, Any, str]] = set()
         self._last_seat_signatures: dict[Role, str] = {}
+        self._seat_failure_counts: dict[Role, int] = {}
+        self._seat_retry_after: dict[Role, float] = {}
         self._commit_ready: set[Role] = set()
+        self._fast_round_robin_after: str | None = None
         self.last_tick = TickReport()
         self._roles = tuple(sorted(seats, key=lambda item: (item is not Role.COMMANDER, item.value))) if seats is not None else SLOW_ROLES
         self.work_root = Path(work_root).resolve() if work_root is not None else None
@@ -578,6 +636,8 @@ class RTSRuntime:
                 parallelism_enabled=parallelism_enabled,
                 max_parallel_requests=max_parallel_requests,
                 on_slot_available=self._schedule_role_requests,
+                on_success=self._seat_request_succeeded,
+                on_request_failed=self._seat_request_failed,
             )
         self.debug_panel = debug_panel or DebugPanel(self.summary)
 
@@ -590,7 +650,7 @@ class RTSRuntime:
         port: int = 41234,
         work_root: str | Path | None = None,
         domain_overrides: Mapping[str, str] | None = None,
-        debug_port: int = 8322,
+        debug_port: int = 0,
         user_directive: str = "",
     ) -> RTSRuntime:
         if work_root is not None:
@@ -652,6 +712,7 @@ class RTSRuntime:
             runtime.summary,
             port=debug_port,
             events=runtime.model_events.recent,
+            event_stats=runtime.model_events.stats,
             control=runtime.handle_debug_control,
         )
         return runtime
@@ -701,11 +762,41 @@ class RTSRuntime:
                 raise ValueError("five independent seats were not configured")
             self.fanout.start()
         if start_panel:
-            self.debug_panel.start()
+            try:
+                self.debug_panel.start()
+                self._publish_debug_endpoint()
+            except Exception:
+                self.debug_panel.stop()
+                raise
+
+    def _debug_endpoint_path(self) -> Path:
+        return Path(__file__).resolve().parents[2] / "logs" / "runtime-endpoint.json"
+
+    def _publish_debug_endpoint(self) -> None:
+        if self.debug_panel.port <= 0:
+            raise RuntimeError("Debug API не сообщил фактический порт")
+        atomic_write_json(self._debug_endpoint_path(), {
+            "pid": os.getpid(),
+            "host": self.debug_panel.host,
+            "port": self.debug_panel.port,
+        })
+
+    def _remove_debug_endpoint(self) -> None:
+        endpoint_path = self._debug_endpoint_path()
+        try:
+            payload = json.loads(endpoint_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(payload, dict)
+                and payload.get("pid") == os.getpid()
+                and payload.get("port") == self.debug_panel.port
+            ):
+                endpoint_path.unlink(missing_ok=True)
+        except (OSError, ValueError, TypeError):
+            return
 
     def run_forever(self) -> None:
-        self.start(connect=True, start_seats=True, start_panel=True)
         try:
+            self.start(connect=True, start_seats=True, start_panel=True)
             while not self._stop.is_set():
                 if self.game_link is not None:
                     self.game_link.wait_for_update(0.5)
@@ -725,6 +816,7 @@ class RTSRuntime:
         if self.fanout is not None:
             self.fanout.close()
         self.debug_panel.stop()
+        self._remove_debug_endpoint()
         if self.game_link is not None:
             self.game_link.stop()
 
@@ -753,7 +845,8 @@ class RTSRuntime:
             elif current.match_id != self._match_id:
                 self._match_id = current.match_id
                 self._build_execution_state()
-                self._last_seat_signatures = {}
+                self._reset_seat_retry_state(clear_signatures=True)
+                self._fast_round_robin_after = None
                 self._commit_ready.clear()
             reconcile = self.production.reconcile(current)
             self._report_unknown_domains(reconcile)
@@ -799,14 +892,7 @@ class RTSRuntime:
                         if task.task_id in self._admin_missing_tasks and "unknown squad" in str(error):
                             continue
                         self._feedback(task.assignee, error.source, False, str(error), task.task_id)
-                if self.fanout is not None:
-                    for role in sorted(self._roles, key=lambda item: (item is not Role.COMMANDER, item.value)):
-                        if not self._role_has_presence(role, current):
-                            continue
-                        signature = self._seat_signature(role)
-                        if self._last_seat_signatures.get(role) != signature:
-                            if self.fanout.submit(role):
-                                self._last_seat_signatures[role] = signature
+                self._schedule_role_requests()
             else:
                 # Continue observing the game and receipts, but do not load model files,
                 # issue new game commands, progress AI work orders or start model calls.
@@ -925,6 +1011,7 @@ class RTSRuntime:
             return
         alive = {unit.unit_id for unit in current.own if unit.hp > 0}
         arrival_predicates = {"arrived", "at_point", "squad_arrived", "all_arrived"}
+        candidates: list[tuple[Task, str, Any]] = []
         for task in sorted(self.tasks.tasks.values(), key=lambda item: item.task_id):
             if task.kind != "combat" or not task.fast_enabled:
                 continue
@@ -936,53 +1023,71 @@ class RTSRuntime:
                 squad = self.roster.get_squad(squad_id)
                 if squad is None or squad.task_id != task.task_id:
                     continue
-                roster_members = self.roster.members(squad_id)
-                unit_ids = tuple(unit_id for unit_id in roster_members if unit_id in alive)
-                if not unit_ids:
-                    continue
-                team = self.observations.fast_summary(set(unit_ids))
-                if team is None or not team["own"]:
-                    continue
-                valid_until = min(task.due_game_s, current.game_s + self.fast_horizon_s)
-                if current.game_s > valid_until:
-                    continue
-                move = Command(
-                    f"fast-prepared-{uuid.uuid4().hex}",
-                    task.task_id,
-                    Role.FAST,
-                    "move",
-                    current.game_s,
-                    valid_until,
-                    current.seq,
-                    {
-                        "units": list(unit_ids),
-                        "squad_id": squad_id,
-                        "target": task.target.as_list(),
-                        "task_revision": task.revision,
-                    },
-                )
-                request = FastRequest(
-                    squad_id,
-                    task.task_id,
-                    current.game_s,
-                    valid_until,
-                    current.seq,
-                    _fast_team_summary(squad_id, task, team),
-                    (
-                        FastOption("KEEP", "Сохранить текущую команду; новую команду не отдавать"),
-                        FastOption("MOVE", f"Двигаться к цели задачи {task.target.as_list()}", move),
-                    ),
-                )
-                pending = _FastPending(
-                    current.match_id,
-                    request,
-                    task.revision,
-                    roster_members,
-                    unit_ids,
-                    move,
-                )
-                if self._fast_runner.submit(request, self._fast_previous.get(squad_id)):
-                    self._fast_pending[squad_id] = pending
+                candidates.append((task, squad_id, squad))
+
+        candidates.sort(key=lambda item: _squad_order_key(item[1]))
+        if self._fast_round_robin_after is not None and candidates:
+            cursor_key = _squad_order_key(self._fast_round_robin_after)
+            next_index = next(
+                (index for index, candidate in enumerate(candidates) if _squad_order_key(candidate[1]) > cursor_key),
+                0,
+            )
+            candidates = candidates[next_index:] + candidates[:next_index]
+
+        for task, squad_id, squad in candidates:
+            if squad.task_id != task.task_id:
+                continue
+            roster_members = self.roster.members(squad_id)
+            unit_ids = tuple(unit_id for unit_id in roster_members if unit_id in alive)
+            if not unit_ids:
+                continue
+            team = self.observations.fast_summary(set(unit_ids))
+            if team is None or not team["own"]:
+                continue
+            valid_until = min(task.due_game_s, current.game_s + self.fast_horizon_s)
+            if current.game_s > valid_until:
+                continue
+            move = Command(
+                f"fast-prepared-{uuid.uuid4().hex}",
+                task.task_id,
+                Role.FAST,
+                "move",
+                current.game_s,
+                valid_until,
+                current.seq,
+                {
+                    "units": list(unit_ids),
+                    "squad_id": squad_id,
+                    "target": task.target.as_list(),
+                    "task_revision": task.revision,
+                },
+            )
+            request = FastRequest(
+                squad_id,
+                task.task_id,
+                current.game_s,
+                valid_until,
+                current.seq,
+                _fast_team_summary(squad_id, task, team),
+                (
+                    FastOption("KEEP", "Сохранить текущую команду; новую команду не отдавать"),
+                    FastOption("MOVE", f"Двигаться к цели задачи {task.target.as_list()}", move),
+                ),
+            )
+            pending = _FastPending(
+                current.match_id,
+                request,
+                task.revision,
+                roster_members,
+                unit_ids,
+                move,
+            )
+            if self._fast_runner.submit(request, self._fast_previous.get(squad_id)):
+                self._fast_pending[squad_id] = pending
+                self._fast_round_robin_after = squad_id
+                # Admit at most one new squad per game tick. The next tick starts
+                # after this squad, while already-running workers remain in flight.
+                break
 
     def _drain_fast_decisions(self) -> None:
         for result in self._fast_runner.drain():
@@ -1154,8 +1259,17 @@ class RTSRuntime:
             "tasks": [_task_view(task) for task in tasks],
             "inbox": [message.message_id for message in self.inbox.pending(role, current.game_s)],
         }
+        value["economy"] = {
+            "funds_band": current.funds // 500,
+            "income": current.income,
+        }
         if role is Role.COMMANDER:
-            value["own_counts"] = self.observations.commander_summary()["own_by_type"]
+            summary = self.observations.commander_summary()
+            value["own_counts"] = summary["own_by_type"]
+            value["enemy_counts"] = summary["visible_enemies_by_type"]
+            value["ally_counts"] = summary["allies_by_type"]
+            map_data = self.game_link.map_data if self.game_link is not None else None
+            value["spatial"] = _commander_spatial_brief(current, map_data)
         else:
             units = [
                 unit for unit in current.own
@@ -1166,10 +1280,19 @@ class RTSRuntime:
                 "id": unit.unit_id,
                 "type": unit.type,
                 "action": unit.action,
-                "complete": unit.progress >= 1.0,
+                "position_bucket": _position_bucket(unit.point),
+                "progress_band": round(unit.progress * 10),
                 "health_band": int(4 * unit.hp / unit.max_hp),
                 "delegated": unit.delegated,
-                "queue": [(dict(item).get("action"), dict(item).get("count")) for item in unit.production_queue],
+                "current_order": unit.current_order.summary() if unit.current_order is not None else None,
+                "queue": [
+                    (
+                        dict(item).get("action"),
+                        dict(item).get("count"),
+                        _progress_band(dict(item).get("progress", 0.0)),
+                    )
+                    for item in unit.production_queue
+                ],
             } for unit in units]
             value["roster"] = [_squad_view(squad) for squad in self.roster.squads.values() if squad.owner is role]
         value["work_orders"] = [
@@ -1180,13 +1303,20 @@ class RTSRuntime:
             (plan_id, self.production.result(plan_id).stage.value, self.production.result(plan_id).error)
             for plan_id, task_id in self._production_tasks.items() if task_id in task_ids
         ]
-        own_points = [unit.point for unit in current.own if unit.domain == role.value]
-        value["relevant_enemies"] = [
-            (unit.unit_id, unit.type, int(4 * unit.hp / unit.max_hp))
-            for unit in current.enemies
-            if any(task.area.contains(unit.point) for task in tasks)
-            or any(math.hypot(unit.point.x - point.x, unit.point.y - point.y) <= 20 for point in own_points)
-        ]
+        if role is not Role.COMMANDER:
+            value["visible_enemies"] = [
+                (
+                    unit.unit_id,
+                    unit.type,
+                    _position_bucket(unit.point),
+                    int(4 * unit.hp / unit.max_hp),
+                )
+                for unit in current.enemies
+            ]
+            value["allies"] = [
+                (unit.unit_id, unit.type, _position_bucket(unit.point), unit.action)
+                for unit in current.allies
+            ]
         return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
     def seat_request(self, role: Role) -> SeatRequest | None:
@@ -1235,6 +1365,9 @@ class RTSRuntime:
                 current.seq,
                 current.game_s,
                 current.game_s + 300,
+                signature=self._seat_signature(role),
+                role_instruction=_role_agents(role),
+                context_counts=_prompt_context_counts(input_value),
                 image_data_url=image_data_url,
                 image_metadata=image_metadata,
             )
@@ -1379,7 +1512,7 @@ class RTSRuntime:
                 }
             self.ai_enabled = True
             self.fanout.set_enabled(True)
-            self._last_seat_signatures.clear()
+            self._reset_seat_retry_state(clear_signatures=True)
             self._schedule_role_requests()
             return {
                 "accepted": True,
@@ -1398,7 +1531,7 @@ class RTSRuntime:
             self._fast_pending.clear()
             self._fast_runner.reset()
             self.ai_enabled = True
-            self._last_seat_signatures.clear()
+            self._reset_seat_retry_state(clear_signatures=True)
             self.fanout.restart()
             return {
                 "accepted": True,
@@ -1428,13 +1561,50 @@ class RTSRuntime:
             current = self.observations.latest
             if current is None or self.game_link is not None and self.game_link.menu_background:
                 return
+            now = time.monotonic()
             for role in sorted(self._roles, key=lambda item: (item is not Role.COMMANDER, item.value)):
                 if not self._role_has_presence(role, current):
                     continue
+                if self._seat_retry_after.get(role, 0.0) > now:
+                    continue
                 signature = self._seat_signature(role)
                 if self._last_seat_signatures.get(role) != signature:
-                    if self.fanout.submit(role):
-                        self._last_seat_signatures[role] = signature
+                    self.fanout.submit(role)
+
+    def _seat_request_succeeded(self, request: SeatRequest) -> None:
+        with self._state_lock:
+            self._last_seat_signatures[request.role] = request.signature
+            self._seat_failure_counts.pop(request.role, None)
+            self._seat_retry_after.pop(request.role, None)
+
+    def _reset_seat_retry_state(self, *, clear_signatures: bool = False) -> None:
+        """Clear retry bookkeeping at one well-defined lifecycle boundary."""
+        if clear_signatures:
+            self._last_seat_signatures.clear()
+        self._seat_failure_counts.clear()
+        self._seat_retry_after.clear()
+
+    def _seat_request_failed(self, request: SeatRequest, error: Exception) -> float:
+        """Schedule retries by exception type, never by localized error text."""
+        retryable = isinstance(
+            error,
+            (TimeoutError, ConnectionError, TransientTransportError, ModelUnavailableError),
+        )
+        if isinstance(error, (ProviderRejectedRequest, InvalidModelResponseError, ValueError, TypeError)):
+            retryable = False
+        if not retryable:
+            with self._state_lock:
+                self._last_seat_signatures[request.role] = request.signature
+                self._seat_failure_counts.pop(request.role, None)
+                self._seat_retry_after.pop(request.role, None)
+            return 0.0
+        with self._state_lock:
+            attempts = self._seat_failure_counts.get(request.role, 0) + 1
+            self._seat_failure_counts[request.role] = attempts
+            base_delay = min(60.0, 2.0 ** min(attempts - 1, 6))
+            delay = base_delay * random.uniform(0.8, 1.2)
+            self._seat_retry_after[request.role] = time.monotonic() + delay
+        return delay
 
     @staticmethod
     def _role_has_presence(role: Role, current: Observation) -> bool:
@@ -1473,6 +1643,7 @@ class RTSRuntime:
         if observation is not None:
             unknown = [unit.summary() for unit in current.own if unit.domain == "unknown"] if current else []
             observation["unknown_domain_units"] = unknown
+        map_data = self.game_link.map_data if self.game_link is not None else None
         paths = self.role_paths.get(role)
         result = {
             "role": role.value,
@@ -1506,9 +1677,12 @@ class RTSRuntime:
                 "time": "game_seconds",
             },
         }
+        if role is Role.COMMANDER and current is not None:
+            spatial = _commander_spatial_brief(current, map_data)
+            if spatial is not None and observation is not None:
+                observation["spatial"] = spatial
         if self.user_directive:
             result["user_directive"] = self.user_directive
-        map_data = self.game_link.map_data if self.game_link is not None else None
         if map_data is not None:
             result["map"] = _map_brief(map_data)
             if current is not None:
@@ -1606,6 +1780,7 @@ class RTSRuntime:
                 "fast": dict(self._fast_runner.status(), reports=self._fast_reports),
                 "executor_errors": list(self.executor.errors),
                 "game_connected": self.game_link.connected if self.game_link is not None else False,
+                "game_agent_health": self.game_link.agent_health_summary() if self.game_link is not None else None,
                 "multiplayer_allowed": self.game_link.multiplayer_allowed if self.game_link is not None else None,
                 "map_image_enabled": self.map_image_enabled,
                 "model_event_count": len(self.model_events.recent(300)),
@@ -1618,6 +1793,10 @@ class RTSRuntime:
                     "status": self.game_link.control_context.get("status", "waiting") if self.game_link is not None else "waiting",
                     "role": self.game_link.control_context.get("role", "unknown") if self.game_link is not None else "unknown",
                     "reason": self.game_link.control_context.get("message", "Ожидается подтверждение локального игрока игры.") if self.game_link is not None else "Ожидается подключение игрового агента.",
+                    "game_local_player_id": self.game_link.control_context.get("game_local_player_id") if self.game_link is not None else None,
+                    "bound_player_id": self.game_link.control_context.get("bound_player_id") if self.game_link is not None else None,
+                    "network_local_player_id": self.game_link.control_context.get("network_local_player_id") if self.game_link is not None else None,
+                    "identity_matches": self.game_link.control_context.get("identity_matches") if self.game_link is not None else None,
                 },
                 "game_link_errors": list(self.game_link.errors) if self.game_link is not None else [],
                 "map_path": self.game_link.map_data.get("path") if self.game_link is not None and self.game_link.map_data else None,
@@ -2449,6 +2628,103 @@ def _map_brief(map_data: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _position_bucket(point: GridPoint, size: int = 8) -> tuple[int, int]:
+    """Coarsen movement triggers so one-cell pathing does not spam model calls."""
+    return point.x // size, point.y // size
+
+
+def _progress_band(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return max(0, min(10, round(float(value) * 10)))
+
+
+def _commander_spatial_brief(
+    current: Observation,
+    map_data: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    if not isinstance(map_data, Mapping) or map_data.get("match_id") != current.match_id:
+        return None
+    width, height = map_data.get("width"), map_data.get("height")
+    if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
+        return None
+
+    columns = rows = 4
+    sectors: dict[tuple[int, int], dict[str, Any]] = {}
+
+    def sector_for(point: GridPoint) -> tuple[int, int] | None:
+        if not (0 <= point.x < width and 0 <= point.y < height):
+            return None
+        return min(columns - 1, point.x * columns // width), min(rows - 1, point.y * rows // height)
+
+    for group_name, units in (("own", current.own), ("allies", current.allies), ("visible_enemies", current.enemies)):
+        for unit in units:
+            key = sector_for(unit.point)
+            if key is None:
+                continue
+            sector = sectors.setdefault(key, {
+                "own": {"total": 0, "by_domain": {}, "buildings": 0},
+                "allies": {"total": 0, "by_domain": {}},
+                "visible_enemies": {"total": 0, "by_type": {}},
+            })
+            if group_name == "visible_enemies":
+                bucket = sector["visible_enemies"]
+                bucket["total"] += 1
+                bucket["by_type"][unit.type] = bucket["by_type"].get(unit.type, 0) + 1
+            else:
+                bucket = sector[group_name]
+                bucket["total"] += 1
+                bucket["by_domain"][unit.domain] = bucket["by_domain"].get(unit.domain, 0) + 1
+                if group_name == "own" and unit.building:
+                    bucket["buildings"] += 1
+
+    result = []
+    for (column, row), values in sorted(sectors.items(), key=lambda item: (item[0][1], item[0][0])):
+        if not any(group["total"] for group in values.values()):
+            continue
+        left, right = column * width // columns, (column + 1) * width // columns
+        top, bottom = row * height // rows, (row + 1) * height // rows
+        result.append({
+            "id": f"{chr(65 + column)}{row + 1}",
+            "bounds": {"left": left, "top": top, "right": right, "bottom": bottom},
+            **values,
+        })
+    return {
+        "grid": {"columns": columns, "rows": rows},
+        "note": "Показаны только свои силы, союзники и обнаруженные противники; пустой сектор не доказывает отсутствие скрытых врагов.",
+        "sectors": result,
+    }
+
+
+def _prompt_context_counts(context: Mapping[str, Any]) -> dict[str, int]:
+    """Count major prompt collections before JSON encoding; avoid reparsing the prompt."""
+    counts: dict[str, int] = {}
+    facts = context.get("facts")
+    if isinstance(facts, Mapping):
+        for key in (
+            "own", "allies", "visible_enemies", "production_facilities",
+            "unknown_domain_units",
+        ):
+            value = facts.get(key)
+            if isinstance(value, (list, tuple)):
+                counts[f"facts.{key}"] = len(value)
+        changes = facts.get("changes")
+        if isinstance(changes, Mapping):
+            for key, value in changes.items():
+                if isinstance(value, (list, tuple)):
+                    counts[f"facts.changes.{key}"] = len(value)
+        spatial = facts.get("spatial")
+        if isinstance(spatial, Mapping) and isinstance(spatial.get("sectors"), (list, tuple)):
+            counts["facts.spatial.sectors"] = len(spatial["sectors"])
+
+    for key in ("tasks", "inbox", "journal", "roster"):
+        value = context.get(key)
+        if isinstance(value, (list, tuple)):
+            counts[key] = len(value)
+    return counts
+
+
+@lru_cache(maxsize=5)
 def _role_agents(role: Role) -> str:
     labels = {
         Role.COMMANDER: "Главнокомандующий",

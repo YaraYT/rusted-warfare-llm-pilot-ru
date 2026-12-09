@@ -1,4 +1,6 @@
 @echo off
+chcp 65001 >nul
+set "PYTHONUTF8=1"
 setlocal
 set "ROOT=%~dp0.."
 for %%I in ("%ROOT%") do set "ROOT=%%~fI"
@@ -8,7 +10,7 @@ if not errorlevel 1 (
 ) else (
   where python >nul 2>nul
   if errorlevel 1 (
-    echo [ERROR] Python 3.11+ was not found.
+    echo [ОШИБКА] Python 3.11+ не найден.
     exit /b 1
   )
   start "Rusted Warfare LLM Pilot RU Dashboard" /D "%ROOT%" python bridge\webui.py

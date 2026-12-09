@@ -8,6 +8,23 @@ from unittest.mock import patch
 from bridge import webui
 
 
+class RuntimeEndpointTests(unittest.TestCase):
+    def test_dashboard_uses_only_endpoint_owned_by_current_controller_pid(self):
+        import json
+        with tempfile.TemporaryDirectory() as directory:
+            endpoint = Path(directory) / "runtime-endpoint.json"
+            endpoint.write_text(json.dumps({"pid": 4242, "host": "127.0.0.1", "port": 49152}), encoding="utf-8")
+            self.assertEqual(
+                webui.runtime_debug_base_url({"running": True, "pid": 4242}, endpoint),
+                "http://127.0.0.1:49152",
+            )
+            self.assertIsNone(webui.runtime_debug_base_url({"running": True, "pid": 4243}, endpoint))
+            endpoint.write_text(json.dumps({"pid": 4242, "host": "0.0.0.0", "port": 49152}), encoding="utf-8")
+            self.assertIsNone(webui.runtime_debug_base_url({"running": True, "pid": 4242}, endpoint))
+            endpoint.write_text(json.dumps({"pid": 4242, "host": "127.0.0.1", "port": 65536}), encoding="utf-8")
+            self.assertIsNone(webui.runtime_debug_base_url({"running": True, "pid": 4242}, endpoint))
+
+
 class DashboardConfigTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -231,6 +248,24 @@ class DashboardConfigTests(unittest.TestCase):
         self.assertIn('id="parallelism-max"', html)
         self.assertIn("putImageData", script)
         self.assertIn("summary.map", script)
+
+    def test_dashboard_fixes_map_visibility_and_exposes_model_exchange_counters(self):
+        root = Path(__file__).resolve().parents[1] / "bridge" / "web"
+        html = (root / "index.html").read_text(encoding="utf-8")
+        script = (root / "app.js").read_text(encoding="utf-8")
+        style = (root / "style.css").read_text(encoding="utf-8")
+        self.assertIn('id="model-event-summary"', html)
+        self.assertIn("fitMapCanvas", script)
+        self.assertIn("requestAnimationFrame(fitMapCanvas)", script)
+        self.assertIn('"ОТПРАВЛЕНО МОДЕЛИ"', script)
+        self.assertIn('"ОТВЕТ МОДЕЛИ"', script)
+        self.assertIn("Фактически отправленные сообщения:", script)
+        self.assertIn("Схема инструментов, переданная провайдеру:", script)
+        self.assertIn("Вызовы инструментов, возвращённые моделью:", script)
+        self.assertIn("текст ответа ограничен первыми 8 000 символами", script)
+        self.assertIn("Неуспешных запросов:", script)
+        self.assertIn("[hidden] {", style)
+        self.assertIn("display: none !important", style)
 
     def test_dashboard_contains_model_summary_mount_and_multiplayer_consent(self):
         html = (webui.WEB / "index.html").read_text(encoding="utf-8")

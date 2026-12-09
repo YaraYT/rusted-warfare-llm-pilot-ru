@@ -28,7 +28,32 @@ class SettingsTests(unittest.TestCase):
             self.assertFalse(settings.parallelism_enabled)
             self.assertEqual(settings.max_parallel_requests, 1)
             config.write_text(template.replace("max_requests = 1", "max_requests = 6"), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "between 1 and 5"):
+            with self.assertRaisesRegex(ValueError, "от 1 до 5"):
+                load_settings(config)
+
+    def test_config_rejects_misspelled_throttle_keys_and_unknown_effort(self):
+        template = (Path(__file__).resolve().parents[1] / "config.example.toml").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.toml"
+            config.write_text(template.replace("delay_seconds = 0.0", "delay_second = 0.0"), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Неизвестный параметр.*delay_second"):
+                load_settings(config)
+            config.write_text(template.replace('effort = "none"', 'effort = "heigh"', 1), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "effort должен быть"):
+                load_settings(config)
+
+    def test_fast_model_table_is_optional_only_when_fast_layer_is_disabled(self):
+        template = (Path(__file__).resolve().parents[1] / "config.example.toml").read_text(encoding="utf-8")
+        fast_start = template.index("[models.fast]")
+        without_fast = template[:fast_start].rstrip() + "\n"
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.toml"
+            config.write_text(without_fast, encoding="utf-8")
+            settings = load_settings(config)
+            self.assertFalse(settings.fast_enabled)
+            self.assertEqual(settings.fast_model, "gpt-4.1-mini")
+            config.write_text(without_fast.replace("fast_enabled = false", "fast_enabled = true"), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "fast_enabled=true"):
                 load_settings(config)
 
     def test_config_has_five_roles_and_selected_models(self):
@@ -164,6 +189,21 @@ class RealRunDirectoryTests(unittest.TestCase):
         runtime = RTSRuntime.create_real(self.settings, **kwargs)
         self.runtimes.append(runtime)
         return runtime
+
+    def test_debug_panel_publishes_and_removes_its_actual_ephemeral_port(self):
+        import json
+        import os
+        runtime = self.create_runtime()
+        endpoint = Path(self.temporary.name) / "runtime-endpoint.json"
+        runtime._debug_endpoint_path = lambda: endpoint
+        runtime.start(connect=False, start_seats=False, start_panel=True)
+        payload = json.loads(endpoint.read_text(encoding="utf-8"))
+        self.assertEqual(payload["pid"], os.getpid())
+        self.assertEqual(payload["host"], "127.0.0.1")
+        self.assertEqual(payload["port"], runtime.debug_panel.port)
+        self.assertGreater(payload["port"], 0)
+        runtime.close()
+        self.assertFalse(endpoint.exists())
 
     def test_default_start_uses_new_independent_run_directory_every_time(self):
         legacy_build = self.settings.match_directory / "controller" / "roles" / "build"

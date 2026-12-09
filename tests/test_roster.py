@@ -44,6 +44,19 @@ class CompositionTests(unittest.TestCase):
         self.assertIsNone(roster.squad_of(3))
 
 
+class AssignmentReportDefaultTests(unittest.TestCase):
+    def test_skipped_mapping_default_is_created_per_instance_and_is_immutable(self):
+        from bridge.rts.roster import AssignmentReport
+
+        first = AssignmentReport()
+        second = AssignmentReport()
+        self.assertEqual(dict(first.skipped), {})
+        self.assertEqual(dict(second.skipped), {})
+        self.assertIsNot(first.skipped, second.skipped)
+        with self.assertRaises(TypeError):
+            first.skipped[1] = "blocked"
+
+
 class AssignmentTests(unittest.TestCase):
     def test_new_units_follow_explicit_priority_and_never_duplicate(self):
         roster = Roster()

@@ -20,7 +20,7 @@ from bridge.rts.runtime import RTSRuntime
 from bridge.rts.seats.protocol import SLOW_ROLES, SeatReply
 from bridge.rts.settings import load_settings
 from bridge.rts.bootstrap import ensure_config, load_secrets_into_environment
-from bridge.rts.game_launcher import configured_game_directory, ensure_game_agent
+from bridge.rts.game_launcher import configured_game_directory, discover_game_dir, ensure_game_agent
 from bridge.rts.single_instance import ControlLock
 
 
@@ -242,17 +242,21 @@ def run_offline_demo():
 def main() -> int:
     parser = argparse.ArgumentParser(description="Контроллер восстановленной RTS")
     parser.add_argument("--check", action="store_true", help="проверить настройки без подключения")
+    parser.add_argument("--print-game-dir", action="store_true", help="вывести найденную папку игры и завершить работу")
     parser.add_argument("--offline-demo", action="store_true", help="запустить изолированную демонстрацию в памяти")
     parser.add_argument("--lock-port", type=int, default=41235)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=41234)
-    parser.add_argument("--debug-port", type=int, default=8322)
+    parser.add_argument("--debug-port", type=int, default=0, help="порт диагностического API; 0 — выбрать свободный")
     parser.add_argument("--roles", help="роли для запуска через запятую; по умолчанию используются роли из config.toml")
     parser.add_argument("--objective", default="", help="текущая цель пользователя; способ её достижения выбирают модели")
     parser.add_argument("--no-launch-game", action="store_true", help="не запускать игру автоматически; подключиться к уже работающему агенту")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     ensure_config(root)
+    if args.print_game_dir:
+        print(discover_game_dir(root, configured_game_directory(root / "config.toml")))
+        return 0
     settings = load_settings(root / "config.toml")
     if args.roles is not None:
         roles = tuple(Role(value.strip()) for value in args.roles.split(",") if value.strip())

@@ -24,6 +24,10 @@ final class GameRuntime implements MatchProvider {
     private long seenConnectionVersion = -1;
     private long controlContextConnectionVersion = -1;
     private boolean mapDirty = true;
+    private long lastHealthSentAt = Long.MIN_VALUE;
+    private String lastCallbackErrorStage;
+    private String lastCallbackError;
+    private long lastCallbackErrorAt;
 
     GameRuntime() {
         this(false);
@@ -129,25 +133,85 @@ final class GameRuntime implements MatchProvider {
         if (engine == null) {
             return;
         }
+        boolean matchReady = false;
         try {
-            boolean matchReady = synchronizeMatch(engine);
-            // A client may connect after the match has already started. Re-send the
-            // authoritative local-player binding for each new NDJSON connection.
+            matchReady = synchronizeMatch(engine);
+            recordCallbackSuccess("synchronize_match");
+        } catch (Throwable failure) {
+            recordCallbackFailure("synchronize_match", failure);
+            // A failed identity/match synchronization must fail closed. Do not execute
+            // queued commands against a possibly stale or partially switched player.
+            controlBlocked = true;
+            controlReason = "game_tick_sync_error";
+            matchReady = false;
+            try {
+                commands.reset(engine, "game_tick_sync_error");
+                publishControlContext(engine, "blocked", "game_tick_sync_error");
+            } catch (Throwable secondary) {
+                recordCallbackFailure("block_after_sync_error", secondary);
+            }
+        }
+
+        // Telemetry and command execution are deliberately isolated. A map/snapshot
+        // serialization error must not skip the inbound command queue for this tick.
+        try {
             if (server.hasClient() && controlContextConnectionVersion != server.connectionVersion()) {
                 publishCurrentControlContext(engine);
             }
-            if (matchReady) {
-                commands.observe(engine);
-                emitState(engine);
-            }
-            // Always drain inbound requests. If the local-player identity is not valid,
-            // GameCommands rejects them instead of allowing an old queue to execute later.
-            drainCommands(engine);
-            lastTick = engine.bx;
-            lastGameMs = engine.by;
+            recordCallbackSuccess("publish_control_context");
         } catch (Throwable failure) {
-            Log.error("game tick failed", failure);
+            recordCallbackFailure("publish_control_context", failure);
         }
+
+        if (matchReady) {
+            try {
+                commands.observe(engine);
+                recordCallbackSuccess("observe_pending_commands");
+            } catch (Throwable failure) {
+                recordCallbackFailure("observe_pending_commands", failure);
+            }
+            try {
+                emitState(engine);
+                recordCallbackSuccess("emit_state");
+            } catch (Throwable failure) {
+                recordCallbackFailure("emit_state", failure);
+            }
+        }
+
+        // Always drain inbound requests, even if observation or map rendering failed.
+        // GameCommands revalidates the match, player, unit ownership and command policy.
+        try {
+            drainCommands(engine);
+            recordCallbackSuccess("drain_commands");
+        } catch (Throwable failure) {
+            recordCallbackFailure("drain_commands", failure);
+        }
+
+        try {
+            publishHealth(engine);
+            recordCallbackSuccess("publish_health");
+        } catch (Throwable failure) {
+            recordCallbackFailure("publish_health", failure);
+        }
+        lastTick = engine.bx;
+        lastGameMs = engine.by;
+    }
+
+    private void recordCallbackSuccess(String stage) {
+        if (stage.equals(lastCallbackErrorStage)) {
+            lastCallbackErrorStage = null;
+            lastCallbackError = null;
+            lastCallbackErrorAt = 0L;
+        }
+    }
+
+    private void recordCallbackFailure(String stage, Throwable failure) {
+        lastCallbackErrorStage = stage;
+        String message = failure == null ? "unknown" : failure.getClass().getSimpleName()
+            + (failure.getMessage() == null ? "" : ": " + failure.getMessage());
+        lastCallbackError = message.length() > 200 ? message.substring(0, 200) : message;
+        lastCallbackErrorAt = System.currentTimeMillis();
+        Log.error("game-thread callback failed at " + stage, failure);
     }
 
     private boolean synchronizeMatch(l engine) {
@@ -178,6 +242,9 @@ final class GameRuntime implements MatchProvider {
             localPlayer = null;
             controlBlocked = false;
             controlReason = null;
+            lastCallbackErrorStage = null;
+            lastCallbackError = null;
+            lastCallbackErrorAt = 0L;
             matchCounter++;
             matchId = "match-" + matchCounter;
             currentSeq = 1;
@@ -212,15 +279,19 @@ final class GameRuntime implements MatchProvider {
             return false;
         }
 
-        // Once a bound player becomes invalid or changes, do not silently resume
-        // later in the same match. A fresh match is required to establish a new binding.
-        if (controlBlocked) {
-            return false;
-        }
         String failure = localPlayerFailure(engine, localPlayer);
         if (failure != null) {
             blockControl(engine, failure);
             return false;
+        }
+        // A temporary engine/network identity gap must not disable the agent for
+        // the rest of the match. Resume only after the originally bound object is
+        // back in engine.bs and still matches the network-local player. Never rebind
+        // to a different team in the middle of a match.
+        if (controlBlocked) {
+            controlBlocked = false;
+            controlReason = null;
+            publishControlContext(engine, "active", null);
         }
         return true;
     }
@@ -265,6 +336,57 @@ final class GameRuntime implements MatchProvider {
         }
     }
 
+    private static String limitedText(String value, int limit) {
+        if (value == null || value.length() <= limit) {
+            return value;
+        }
+        return value.substring(0, limit);
+    }
+
+    private static Integer teamId(Object player) {
+        return player instanceof n ? Integer.valueOf(((n) player).k) : null;
+    }
+
+    private Integer networkLocalPlayerId(l engine) {
+        if (engine.bX == null || !engine.bX.B) {
+            return null;
+        }
+        return teamId(engine.bX.z);
+    }
+
+    private boolean identityMatches(l engine) {
+        return engine.bX == null || !engine.bX.B || engine.bs == engine.bX.z;
+    }
+
+    private void publishHealth(l engine) {
+        if (!server.hasClient()) {
+            return;
+        }
+        long now = System.nanoTime();
+        if (lastHealthSentAt != Long.MIN_VALUE && now - lastHealthSentAt < 2_000_000_000L) {
+            return;
+        }
+        lastHealthSentAt = now;
+        Map<String, Object> event = new LinkedHashMap<String, Object>();
+        event.put("type", "health");
+        event.put("match_id", matchId);
+        event.put("tick", Integer.valueOf(engine.bx));
+        event.put("game_ms", Integer.valueOf(engine.by));
+        event.put("control_status", controlBlocked ? "blocked"
+            : (localPlayer != null && controlTeam(engine) != null ? "active" : "waiting"));
+        event.put("control_reason", limitedText(controlReason, 160));
+        event.put("game_local_player_id", teamId(engine.bs));
+        event.put("bound_player_id", teamId(localPlayer));
+        event.put("network_local_player_id", networkLocalPlayerId(engine));
+        event.put("identity_matches", Boolean.valueOf(identityMatches(engine)));
+        event.put("pending_commands", Integer.valueOf(commands.pendingCount()));
+        event.put("delegated_units", Integer.valueOf(commands.delegatedIds().size()));
+        event.put("last_callback_error_stage", limitedText(lastCallbackErrorStage, 80));
+        event.put("last_callback_error", lastCallbackError);
+        event.put("last_callback_error_at", Long.valueOf(lastCallbackErrorAt));
+        server.send(Json.write(event));
+    }
+
     private void publishControlContext(l engine, String status, String reason) {
         controlContextConnectionVersion = server.connectionVersion();
         Map<String, Object> event = new LinkedHashMap<String, Object>();
@@ -274,6 +396,10 @@ final class GameRuntime implements MatchProvider {
         event.put("role", localPlayerRole(engine));
         event.put("match_id", matchId);
         event.put("team_id", localPlayer == null ? null : Integer.valueOf(localPlayer.k));
+        event.put("game_local_player_id", teamId(engine.bs));
+        event.put("bound_player_id", teamId(localPlayer));
+        event.put("network_local_player_id", networkLocalPlayerId(engine));
+        event.put("identity_matches", Boolean.valueOf(identityMatches(engine)));
         if (reason != null) {
             event.put("reason", reason);
         }
@@ -328,6 +454,9 @@ final class GameRuntime implements MatchProvider {
             currentSeq++;
             try {
                 server.send(StateSnapshots.map(engine, matchId, currentSeq));
+                mapDirty = false;
+                lastSnapshotSecond = Long.MIN_VALUE;
+                recordCallbackSuccess("map_observation");
             } catch (Throwable failure) {
                 Map<String, Object> error = new LinkedHashMap<String, Object>();
                 error.put("type", "map");
@@ -336,17 +465,22 @@ final class GameRuntime implements MatchProvider {
                 error.put("seq", Long.valueOf(currentSeq));
                 error.put("error", "map_observation_failed");
                 server.send(Json.write(error));
-                Log.error("map observation failed", failure);
+                // Keep mapDirty=true so a transient reflection/serialization failure
+                // is retried rather than leaving the dashboard without a map forever.
+                recordCallbackFailure("map_observation", failure);
             }
-            mapDirty = false;
-            lastSnapshotSecond = Long.MIN_VALUE;
         }
         long gameS = gameSeconds(engine);
         if (server.hasClient() && (connectionChanged || gameS != lastSnapshotSecond)) {
             currentSeq++;
-            server.send(StateSnapshots.snapshot(engine, matchId, currentSeq, localPlayer,
-                commands.delegatedIds()));
-            lastSnapshotSecond = gameS;
+            try {
+                server.send(StateSnapshots.snapshot(engine, matchId, currentSeq, localPlayer,
+                    commands.delegatedIds()));
+                lastSnapshotSecond = gameS;
+                recordCallbackSuccess("snapshot_observation");
+            } catch (Throwable failure) {
+                recordCallbackFailure("snapshot_observation", failure);
+            }
         }
         seenConnectionVersion = connection;
     }
@@ -357,7 +491,18 @@ final class GameRuntime implements MatchProvider {
             if (line == null) {
                 return;
             }
-            commands.handle(engine, line);
+            try {
+                commands.handle(engine, line);
+            } catch (Throwable failure) {
+                // One malformed/exceptional request must not poison the remaining
+                // inbound queue for this game tick.
+                recordCallbackFailure("handle_command", failure);
+                try {
+                    malformed(engine, "command_dispatch_exception", line.matchId);
+                } catch (Throwable receiptFailure) {
+                    recordCallbackFailure("command_error_receipt", receiptFailure);
+                }
+            }
         }
     }
 
@@ -386,6 +531,17 @@ final class GameRuntime implements MatchProvider {
         line.put("base_seq", request == null ? null : Long.valueOf(request.baseSeq));
         line.put("valid_until", request == null ? null : Long.valueOf(request.validUntil));
         line.put("accepted_count", Integer.valueOf(acceptedCount));
+        Map<String, Object> control = new LinkedHashMap<String, Object>();
+        control.put("game_local_player_id", teamId(engine.bs));
+        control.put("bound_player_id", teamId(localPlayer));
+        control.put("network_local_player_id", networkLocalPlayerId(engine));
+        control.put("active_control_team_id", teamId(controlTeam(engine)));
+        control.put("identity_matches", Boolean.valueOf(identityMatches(engine)));
+        control.put("control_blocked", Boolean.valueOf(controlBlocked));
+        control.put("control_reason", limitedText(controlReason, 160));
+        control.put("tick", Integer.valueOf(engine.bx));
+        control.put("game_ms", Integer.valueOf(engine.by));
+        line.put("control", control);
         if (error != null) {
             line.put("error", error);
         }

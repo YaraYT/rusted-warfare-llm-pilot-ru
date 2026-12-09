@@ -9,7 +9,7 @@ from collections import deque
 from typing import Any, Callable, Mapping
 
 from .contracts import Command, GridPoint, Receipt, ReceiptStage
-from .observations import Observation, ObservationStore, UnitObservation
+from .observations import Observation, ObservationStore, UnitObservation, UnitOrderObservation
 
 
 class GameLink:
@@ -49,6 +49,8 @@ class GameLink:
         self._match_id: str | None = None
         self._map_hash: str | None = None
         self._map_version = 0
+        self.agent_health: dict[str, Any] | None = None
+        self._agent_health_received_at: float | None = None
 
     @property
     def connected(self) -> bool:
@@ -195,6 +197,9 @@ class GameLink:
                 "reason": "awaiting_local_player",
                 "message": "Матч начался; ожидается подтверждение локального игрока.",
             }
+            # Never display a heartbeat from the previous match as current.
+            self.agent_health = None
+            self._agent_health_received_at = None
         elif kind == "control_context":
             self._accept_control_context(message)
         elif kind == "map":
@@ -204,6 +209,8 @@ class GameLink:
             self._accept_snapshot(message)
         elif kind == "receipt":
             self._accept_receipt(message)
+        elif kind == "health":
+            self._accept_health(message)
         elif kind == "error":
             self._error(str(message.get("error") or "agent_error"))
             return
@@ -240,6 +247,16 @@ class GameLink:
         detail = message.get("message")
         if not isinstance(detail, str) or len(detail) > 1000:
             raise ValueError("invalid control-context message")
+        identity_fields: dict[str, Any] = {}
+        for key in ("game_local_player_id", "bound_player_id", "network_local_player_id"):
+            value = message.get(key)
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError(f"{key} must be a non-negative integer or null")
+            identity_fields[key] = value
+        identity_matches = message.get("identity_matches")
+        if identity_matches is not None and type(identity_matches) is not bool:
+            raise ValueError("identity_matches must be boolean or null")
+        identity_fields["identity_matches"] = identity_matches
         self.control_context = {
             "status": status,
             "source": "local_player",
@@ -248,9 +265,66 @@ class GameLink:
             "match_id": match_id,
             "reason": reason,
             "message": detail,
+            **identity_fields,
         }
         if status != "active":
             self.observations.clear()
+
+    def _accept_health(self, message: dict[str, Any]) -> None:
+        health: dict[str, Any] = {}
+        for key in ("tick", "game_ms", "pending_commands", "delegated_units"):
+            value = message.get(key)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"health.{key} must be a non-negative integer")
+            health[key] = value
+        status = message.get("control_status")
+        if status not in {"active", "blocked", "waiting"}:
+            raise ValueError("health.control_status is invalid")
+        match_id = message.get("match_id")
+        if match_id is not None and (not isinstance(match_id, str) or not match_id):
+            raise ValueError("health.match_id must be a non-empty string or null")
+        if self._match_id is not None and match_id is not None and match_id != self._match_id:
+            raise ValueError("health heartbeat belongs to a different match")
+        for key in ("game_local_player_id", "bound_player_id", "network_local_player_id"):
+            value = message.get(key)
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError(f"health.{key} must be a non-negative integer or null")
+            health[key] = value
+        identity_matches = message.get("identity_matches")
+        if identity_matches is not None and type(identity_matches) is not bool:
+            raise ValueError("health.identity_matches must be boolean or null")
+        reason = message.get("control_reason")
+        if reason is not None and (not isinstance(reason, str) or len(reason) > 160):
+            raise ValueError("health.control_reason is invalid")
+        error_stage = message.get("last_callback_error_stage")
+        if error_stage is not None and (not isinstance(error_stage, str) or len(error_stage) > 80):
+            raise ValueError("health.last_callback_error_stage is invalid")
+        callback_error = message.get("last_callback_error")
+        if callback_error is not None and (not isinstance(callback_error, str) or len(callback_error) > 200):
+            raise ValueError("health.last_callback_error is invalid")
+        error_at = message.get("last_callback_error_at", 0)
+        if type(error_at) is not int or error_at < 0:
+            raise ValueError("health.last_callback_error_at must be a non-negative integer")
+        health.update({
+            "status": status,
+            "match_id": match_id,
+            "identity_matches": identity_matches,
+            "control_reason": reason,
+            "last_callback_error_stage": error_stage,
+            "last_callback_error": callback_error,
+            "last_callback_error_at": error_at,
+        })
+        self.agent_health = health
+        self._agent_health_received_at = time.monotonic()
+
+    def agent_health_summary(self) -> dict[str, Any] | None:
+        if self.agent_health is None or self._agent_health_received_at is None:
+            return None
+        result = dict(self.agent_health)
+        age = max(0.0, time.monotonic() - self._agent_health_received_at)
+        result["age_s"] = round(age, 1)
+        result["responsive"] = age <= 6.0
+        return result
 
     def _accept_map(self, message: dict[str, Any]) -> None:
         path = str(message.get("path") or "").replace("\\", "/").lower()
@@ -344,7 +418,27 @@ class GameLink:
             domain = "build" if value.get("can_build") or value.get("building") else "unknown"
         if domain not in {"land", "build", "air", "navy", "unknown"}:
             raise ValueError("unknown unit domain")
-        order = value.get("current_order") or {}
+        order = value.get("current_order")
+        if order is not None and not isinstance(order, dict):
+            raise ValueError("current_order must be an object")
+        order = order or {}
+        order_kind = order.get("kind")
+        if order_kind is not None and (not isinstance(order_kind, str) or not order_kind):
+            raise ValueError("current_order.kind must be a non-empty string")
+        has_x, has_y = "x" in order, "y" in order
+        if has_x != has_y:
+            raise ValueError("current_order must contain both x and y")
+        order_point = (
+            GridPoint(_integer(order, "x"), _integer(order, "y"))
+            if has_x else None
+        )
+        build_type = order.get("build_type")
+        if build_type is not None and (not isinstance(build_type, str) or not build_type):
+            raise ValueError("current_order.build_type must be a non-empty string")
+        current_order = (
+            UnitOrderObservation(order_kind, order_point, build_type)
+            if order_kind is not None else None
+        )
         hp = _number(value, "hp", default=1)
         max_hp = _number(value, "max_hp", default=max(1, hp))
         actions = value.get("actions", [])
@@ -365,12 +459,13 @@ class GameLink:
             max_hp=max_hp,
             building=bool(value.get("building", False)),
             progress=float(value.get("construction_progress", 1.0)),
-            action=str(order.get("kind") or "idle"),
+            action=order_kind or "idle",
             footprint=_snapshot_footprint(value.get("footprint", "unknown")),
             delegated=_boolean(value, "delegated", False),
             available_actions=tuple(actions),
             production_queue=tuple(production_queue),
             action_details=tuple(action_details),
+            current_order=current_order,
         )
 
     def _accept_receipt(self, message: dict[str, Any]) -> None:

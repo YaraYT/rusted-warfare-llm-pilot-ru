@@ -160,6 +160,88 @@ class RuntimeTests(unittest.TestCase):
         self.runtimes.append(runtime)
         return runtime
 
+    def test_role_signatures_track_relevant_positions_and_economic_bands(self):
+        runtime = self.runtime()
+        first = Observation(
+            "sig-match", 1, 10, 1,
+            own=(unit(1, point=(1, 1)),),
+            enemies=(unit(9, point=(17, 1)),),
+            funds=1000, income=5,
+        )
+        self.assertTrue(runtime.observations.ingest(first).accepted)
+        land_before = runtime._seat_signature(Role.LAND)
+        commander_before = runtime._seat_signature(Role.COMMANDER)
+        request = runtime.seat_request(Role.LAND)
+        self.assertEqual(request.context_counts["facts.own"], 1)
+        self.assertEqual(request.context_counts["facts.visible_enemies"], 1)
+        self.assertEqual(request.context_counts["tasks"], 0)
+
+        changed = Observation(
+            "sig-match", 2, 11, 1,
+            own=(unit(1, point=(9, 1)),),
+            enemies=(unit(9, point=(25, 1)),),
+            funds=1500, income=8,
+        )
+        self.assertTrue(runtime.observations.ingest(changed).accepted)
+        self.assertNotEqual(land_before, runtime._seat_signature(Role.LAND))
+        self.assertNotEqual(commander_before, runtime._seat_signature(Role.COMMANDER))
+
+    def test_transient_model_failure_preserves_a_retryable_signature(self):
+        from unittest.mock import patch
+
+        seats = {Role.LAND: FakeSeat(Role.LAND)}
+        runtime = self.runtime(seats=seats)
+        runtime.observations.ingest(Observation(
+            "retry-match", 1, 10, 1, own=(unit(1),), funds=1000,
+        ))
+        request = SeatRequest(
+            Role.LAND, "{}", "retry-match", 1, 10, 310,
+            signature="not-yet-successful",
+        )
+        from bridge.rts.seats.openai import TransientTransportError
+        with patch("bridge.rts.runtime.time.monotonic", return_value=100.0):
+            delay = runtime._seat_request_failed(
+                request, TransientTransportError("transport unavailable"),
+            )
+        self.assertGreater(delay, 0)
+        self.assertNotIn(Role.LAND, runtime._last_seat_signatures)
+
+        submitted = []
+        runtime.fanout.submit = lambda role: submitted.append(role) or True
+        with patch("bridge.rts.runtime.time.monotonic", return_value=100.0):
+            runtime._schedule_role_requests()
+        self.assertEqual(submitted, [])
+        with patch("bridge.rts.runtime.time.monotonic", return_value=100.0 + delay + 0.1):
+            runtime._schedule_role_requests()
+        self.assertEqual(submitted, [Role.LAND])
+
+    def test_commander_receives_a_structured_spatial_summary(self):
+        link = GameLink()
+        link._accept_control_context({
+            "status": "active", "source": "local_player", "role": "client",
+            "team_id": 4, "match_id": "spatial-match", "message": "local player confirmed",
+        })
+        width = height = 40
+        link._accept_map({
+            "type": "map", "complete": True, "match_id": "spatial-match", "seq": 1,
+            "game_s": 0, "width": width, "height": height,
+            "rows": ["." * width for _ in range(height)], "resources": [],
+        })
+        link._accept_snapshot({
+            "type": "snapshot", "match_id": "spatial-match", "seq": 2, "game_s": 10,
+            "team": {"id": 4, "funds": 1000},
+            "own": [{"id": 1, "type": "tank", "team": 4, "domain": "land", "x": 2, "y": 2, "hp": 100, "max_hp": 100}],
+            "allies": [],
+            "visible_enemies": [{"id": 9, "type": "enemy_tank", "team": 5, "domain": "land", "x": 33, "y": 33, "hp": 80, "max_hp": 100}],
+        })
+        runtime = RTSRuntime(link, fast_enabled=False, work_root=Path(self.temporary.name) / "spatial-runtime")
+        self.runtimes.append(runtime)
+        facts = runtime.role_input(Role.COMMANDER)["facts"]
+        self.assertNotIn("own", facts)
+        sectors = {item["id"]: item for item in facts["spatial"]["sectors"]}
+        self.assertEqual(sectors["A1"]["own"]["total"], 1)
+        self.assertEqual(sectors["D4"]["visible_enemies"]["total"], 1)
+
     def test_map_image_toggle_changes_the_next_request_and_reports_local_team_limit(self):
         link = GameLink()
         link._accept_control_context({
@@ -751,6 +833,95 @@ class RuntimeTests(unittest.TestCase):
         thread.join()
         self.assertIn("main thread", failures[0])
         self.assertEqual(len(transport.commands), 1)
+
+    def test_retry_classification_is_independent_of_localized_error_text(self):
+        from bridge.rts.seats.openai import ProviderRejectedRequest, TransientTransportError
+
+        runtime = self.runtime(seats={Role.LAND: FakeSeat(Role.LAND)})
+        runtime.observations.ingest(Observation(
+            "retry-types", 1, 10, 1, own=(unit(1),), funds=1000,
+        ))
+        request = SeatRequest(Role.LAND, "{}", "retry-types", 1, 10, 310, signature="s1")
+        self.assertGreater(runtime._seat_request_failed(request, TransientTransportError("transport unavailable")), 0)
+        runtime._reset_seat_retry_state(clear_signatures=True)
+        self.assertEqual(runtime._seat_request_failed(request, ProviderRejectedRequest("HTTP 400", status=400)), 0)
+        self.assertEqual(runtime._last_seat_signatures[Role.LAND], "s1")
+        self.assertEqual(runtime._seat_request_failed(request, RuntimeError("ошибка соединения")), 0)
+
+    def test_progress_band_keeps_unknown_distinct_from_zero(self):
+        from bridge.rts.runtime import _progress_band
+
+        self.assertIsNone(_progress_band(None))
+        self.assertIsNone(_progress_band("unknown"))
+        self.assertIsNone(_progress_band(True))
+        self.assertEqual(_progress_band(0), 0)
+        self.assertEqual(_progress_band(0.5), 5)
+
+    def test_fast_round_robin_uses_numeric_squad_suffix_order(self):
+        from bridge.rts.runtime import _squad_order_key
+
+        self.assertEqual(
+            sorted(("L10", "L2", "B10", "B2", "L1"), key=_squad_order_key),
+            ["B2", "B10", "L1", "L2", "L10"],
+        )
+
+    def test_fast_round_robin_admits_a_waiting_third_squad(self):
+        class TwoCallGateTransport:
+            def __init__(self):
+                self.calls = []
+                self.lock = threading.Lock()
+                self.release = threading.Event()
+                self.two_started = threading.Event()
+                self.two_finished = threading.Event()
+                self.finished_count = 0
+
+            def complete(self, payload, timeout_s):
+                with self.lock:
+                    self.calls.append((payload, timeout_s))
+                    if len(self.calls) >= 2:
+                        self.two_started.set()
+                self.release.wait(timeout=3)
+                with self.lock:
+                    self.finished_count += 1
+                    if self.finished_count >= 2:
+                        self.two_finished.set()
+                return "KEEP"
+
+        transport = TwoCallGateTransport()
+        roster = Roster()
+        for squad_id in ("L1", "L2", "L3"):
+            roster.create_squad(Role.LAND, {"tank": 1}, squad_id=squad_id)
+        runtime = self.runtime(roster=roster, fast=FastLayer(transport))
+        runtime.tick(observation(own=[unit(1), unit(2), unit(3)]))
+        for index, squad_id in enumerate(("L1", "L2", "L3"), start=1):
+            data = task(
+                f"combat-{index}", issuer="commander", assignee="land", squad=squad_id,
+                success=[{"name": "arrived", "args": [squad_id, "4", "5"]}],
+            )
+            data.update({"kind": "combat", "fast_enabled": True})
+            self.assertTrue(runtime.load_tasks(data, actor=Role.COMMANDER).ok)
+
+        runtime.tick()
+        self.assertTrue(_wait_for(lambda: len(transport.calls) == 1))
+        first_squad = json.loads(transport.calls[0][0]["messages"][1]["content"])["squad_id"]
+        self.assertEqual(first_squad, "L1")
+
+        # A later game tick may fill the second worker, but one tick must not
+        # enqueue every candidate squad at once.
+        runtime.tick(observation(seq=2, game_s=11, own=[unit(1), unit(2), unit(3)]))
+        self.assertTrue(transport.two_started.wait(timeout=1))
+        first_two = [
+            json.loads(call[0]["messages"][1]["content"])["squad_id"]
+            for call in transport.calls[:2]
+        ]
+        self.assertEqual(first_two, ["L1", "L2"])
+
+        transport.release.set()
+        self.assertTrue(transport.two_finished.wait(timeout=1))
+        runtime.tick(observation(seq=3, game_s=12, own=[unit(1), unit(2), unit(3)]))
+        self.assertTrue(_wait_for(lambda: len(transport.calls) >= 3))
+        third_squad = json.loads(transport.calls[2][0]["messages"][1]["content"])["squad_id"]
+        self.assertEqual(third_squad, "L3")
 
     def test_noncombat_arrival_never_uses_fast_execution(self):
         transport = FakeFastTransport("MOVE")

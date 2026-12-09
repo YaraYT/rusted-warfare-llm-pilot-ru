@@ -29,6 +29,7 @@ class DebugPanelTests(unittest.TestCase):
             lambda: {"game_s": 20},
             port=0,
             events=lambda limit: [{"phase": "response_received", "seq": 7}][:limit],
+            event_stats=lambda: {"sent_attempts": 4, "failed_requests": 2, "window_events": 9},
             control=lambda name, payload: applied.append((name, payload)) or {
                 "accepted": True, "applied": True, "map_image_enabled": payload.get("enabled")
             },
@@ -36,7 +37,9 @@ class DebugPanelTests(unittest.TestCase):
         panel.start()
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{panel.port}/api/events?limit=5", timeout=2) as response:
-                self.assertEqual(json.loads(response.read())["events"][0]["seq"], 7)
+                event_payload = json.loads(response.read())
+                self.assertEqual(event_payload["events"][0]["seq"], 7)
+                self.assertEqual(event_payload["stats"]["failed_requests"], 2)
             request = urllib.request.Request(
                 f"http://127.0.0.1:{panel.port}/api/control/map-image",
                 data=json.dumps({"enabled": True}).encode("utf-8"),

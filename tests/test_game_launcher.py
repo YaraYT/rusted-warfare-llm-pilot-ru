@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -70,7 +71,7 @@ class GameLauncherTests(unittest.TestCase):
             command = args[0]
             self.assertIn(f"-javaagent:{jar}=", command[1])
             self.assertIn("allowMultiplayer=true", command[1])
-            self.assertEqual(kwargs["cwd"], game)
+            self.assertTrue(os.path.samefile(kwargs["cwd"], game))
             pointer = root / "agent" / "dist" / game_launcher.AGENT_ACTIVE_POINTER
             self.assertEqual(pointer.read_text(encoding="ascii").strip(), jar.name)
 

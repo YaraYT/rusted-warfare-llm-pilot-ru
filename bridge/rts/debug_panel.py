@@ -15,12 +15,14 @@ class DebugPanel:
         port: int = 8322,
         *,
         events: Callable[[int], list[dict[str, Any]]] | None = None,
+        event_stats: Callable[[], dict[str, Any]] | None = None,
         control: Callable[[str, Mapping[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
         if host not in {"127.0.0.1", "localhost", "::1"}:
             raise ValueError("debug API may only bind to loopback")
         self.summary = summary
         self.events = events
+        self.event_stats = event_stats
         self.control = control
         self.host = host
         self.port = port
@@ -32,6 +34,7 @@ class DebugPanel:
             return
         summary = self.summary
         events = self.events
+        event_stats = self.event_stats
         control = self.control
 
         class Handler(BaseHTTPRequestHandler):
@@ -50,7 +53,10 @@ class DebugPanel:
                     if not 1 <= limit <= 300:
                         self._send(400, {"error": "limit должен быть от 1 до 300"})
                         return
-                    self._send(200, {"events": events(limit) if events is not None else []})
+                    self._send(200, {
+                        "events": events(limit) if events is not None else [],
+                        "stats": event_stats() if event_stats is not None else {},
+                    })
                     return
                 if parsed.path == "/":
                     body = (

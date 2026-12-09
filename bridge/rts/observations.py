@@ -10,6 +10,34 @@ from .contracts import GridPoint, Role
 
 
 @dataclass(frozen=True, slots=True)
+class UnitOrderObservation:
+    """The active waypoint/action reported by the game agent."""
+
+    kind: str
+    point: GridPoint | None = None
+    build_type: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.kind, str) or not self.kind:
+            raise ValueError("current order kind must be a non-empty string")
+        if self.point is not None and not isinstance(self.point, GridPoint):
+            raise ValueError("current order point must be a GridPoint")
+        if self.build_type is not None and (
+            not isinstance(self.build_type, str) or not self.build_type
+        ):
+            raise ValueError("current order build_type must be a non-empty string")
+
+    def summary(self) -> dict[str, Any]:
+        result: dict[str, Any] = {"kind": self.kind}
+        if self.point is not None:
+            result["x"] = self.point.x
+            result["y"] = self.point.y
+        if self.build_type is not None:
+            result["build_type"] = self.build_type
+        return result
+
+
+@dataclass(frozen=True, slots=True)
 class UnitObservation:
     unit_id: int
     type: str
@@ -25,6 +53,7 @@ class UnitObservation:
     available_actions: tuple[str, ...] = ()
     production_queue: tuple[Mapping[str, Any], ...] = ()
     action_details: tuple[Mapping[str, Any], ...] = ()
+    current_order: UnitOrderObservation | None = None
 
     def __post_init__(self) -> None:
         for field_name in ("production_queue", "action_details"):
@@ -54,6 +83,8 @@ class UnitObservation:
             or self.footprint[1] < 1
         ):
             raise ValueError("invalid building footprint")
+        if self.current_order is not None and not isinstance(self.current_order, UnitOrderObservation):
+            raise ValueError("current_order must be a UnitOrderObservation")
 
     def summary(self) -> dict[str, Any]:
         footprint = "unknown"
@@ -69,6 +100,7 @@ class UnitObservation:
             "building": self.building,
             "progress": round(self.progress, 3),
             "action": self.action,
+            "current_order": self.current_order.summary() if self.current_order is not None else None,
             "footprint": footprint,
             "delegated": self.delegated,
             "available_actions": list(self.available_actions),
@@ -232,18 +264,56 @@ class ObservationStore:
 
     def changes(self) -> dict[str, Any]:
         if self.latest is None or self.previous is None:
-            return {"new": [], "lost": [], "enemy_new": [], "enemy_gone": []}
+            return {
+                "new": [], "lost": [], "enemy_new": [], "enemy_gone": [],
+                "own_moved": [], "enemy_moved": [],
+                "own_order_changed": [], "own_health_changed": [], "enemy_health_changed": [],
+            }
         before = self.previous
         current = self.latest
         before_own = {unit.unit_id: unit for unit in before.own}
         current_own = {unit.unit_id: unit for unit in current.own}
         before_enemy = {unit.unit_id: unit for unit in before.enemies}
         current_enemy = {unit.unit_id: unit for unit in current.enemies}
+
+        def movement_events(previous: Mapping[int, UnitObservation], latest: Mapping[int, UnitObservation]) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": unit_id,
+                    "from": previous[unit_id].point.as_list(),
+                    "to": latest[unit_id].point.as_list(),
+                }
+                for unit_id in sorted(previous.keys() & latest.keys())
+                if previous[unit_id].point != latest[unit_id].point
+            ][:20]
+
+        def health_events(previous: Mapping[int, UnitObservation], latest: Mapping[int, UnitObservation]) -> list[dict[str, Any]]:
+            return [
+                {"id": unit_id, "hp": [latest[unit_id].hp, latest[unit_id].max_hp]}
+                for unit_id in sorted(previous.keys() & latest.keys())
+                if (previous[unit_id].hp, previous[unit_id].max_hp)
+                != (latest[unit_id].hp, latest[unit_id].max_hp)
+            ][:20]
+
+        own_order_changed = [
+            {
+                "id": unit_id,
+                "order": current_own[unit_id].current_order.summary()
+                if current_own[unit_id].current_order is not None else None,
+            }
+            for unit_id in sorted(before_own.keys() & current_own.keys())
+            if before_own[unit_id].current_order != current_own[unit_id].current_order
+        ][:20]
         return {
             "new": sorted(current_own.keys() - before_own.keys()),
             "lost": sorted(before_own.keys() - current_own.keys()),
             "enemy_new": sorted(current_enemy.keys() - before_enemy.keys()),
             "enemy_gone": sorted(before_enemy.keys() - current_enemy.keys()),
+            "own_moved": movement_events(before_own, current_own),
+            "enemy_moved": movement_events(before_enemy, current_enemy),
+            "own_order_changed": own_order_changed,
+            "own_health_changed": health_events(before_own, current_own),
+            "enemy_health_changed": health_events(before_enemy, current_enemy),
         }
 
 

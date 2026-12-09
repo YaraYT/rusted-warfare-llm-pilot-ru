@@ -179,6 +179,8 @@ function renderDiagnostics(controller, config, runtime) {
     ["Конфигурация", !!config.models, "config.toml загружен"],
     ["Контроллер", !!controller.running, controller.running ? `PID ${controller.pid}` : "Остановлен"],
     ["Рукопожатие Java-агента", !!summary?.game_connected, summary?.game_connected ? "NDJSON hello принят" : controller.running ? "Ожидание соединения и рукопожатия" : "Контроллер не запущен"],
+    ["Игровой поток", !!summary?.game_agent_health?.responsive && !summary?.game_agent_health?.last_callback_error,
+      summary?.game_agent_health ? `${summary.game_agent_health.responsive ? `callback активен · tick ${summary.game_agent_health.tick} · ${summary.game_agent_health.age_s} с назад` : `нет heartbeat ${summary.game_agent_health.age_s} с`}${summary.game_agent_health.last_callback_error ? ` · последняя ошибка ${summary.game_agent_health.last_callback_error_stage || "callback"}: ${summary.game_agent_health.last_callback_error}` : ""}` : "Ожидание heartbeat игрового потока"],
     ["Игровой матч", !!summary?.match_id, summary?.match_id ? `${summary.match_id} · ${summary.game_s ?? "—"} с` : "Ожидание матча и снимка"],
     ["Карта и наблюдения", !!summary?.map, summary?.map ? `${summary.map.width} × ${summary.map.height} · seq ${summary.base_seq}` : "Полный снимок пока не получен"],
     ["Роли моделей", !!summary && startedSeats === totalSeats && totalSeats > 0, summary ? `Запущено ролей: ${startedSeats}/${totalSeats}` : "Runtime недоступен"],
@@ -192,6 +194,17 @@ function renderDiagnostics(controller, config, runtime) {
     row.append(lamp, title, text); host.append(row);
   }
 }
+function fitMapCanvas() {
+  if (!activeMap) return;
+  const canvas = $("match-map"), viewport = $("map-viewport");
+  const style = window.getComputedStyle(viewport);
+  const availableWidth = Math.max(1, viewport.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight));
+  const availableHeight = Math.max(1, viewport.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom));
+  const scale = Math.min(availableWidth / activeMap.width, availableHeight / activeMap.height);
+  canvas.style.width = `${Math.max(1, Math.floor(activeMap.width * scale))}px`;
+  canvas.style.height = `${Math.max(1, Math.floor(activeMap.height * scale))}px`;
+}
+
 function renderMap(map) {
   const canvas = $("match-map"), empty = $("map-empty");
   if (!map || !Array.isArray(map.rows) || map.rows.length !== map.height) {
@@ -204,10 +217,13 @@ function renderMap(map) {
   activeMap = map;
   $("match-tag").textContent = `МАТЧ · ${map.game_s} С`;
   $("map-info").textContent = `${map.width} × ${map.height} · ${map.path || "карта"} · версия ${map.map_version} · снимок ${map.seq}`;
+  empty.hidden = true; canvas.hidden = false;
+  fitMapCanvas();
   if (key === lastMapKey) return;
-  lastMapKey = key; empty.hidden = true; canvas.hidden = false;
+  lastMapKey = key;
   canvas.width = map.width; canvas.height = map.height;
   canvas.style.aspectRatio = `${map.width} / ${map.height}`;
+  fitMapCanvas();
   const ctx = canvas.getContext("2d", {alpha: false});
   if (!ctx) return;
   ctx.imageSmoothingEnabled = false;
@@ -242,6 +258,8 @@ function renderMap(map) {
   }
   drawUnits(map.enemies, true); drawUnits(map.allies, false, true); drawUnits(map.own, false);
 }
+window.addEventListener("resize", fitMapCanvas);
+
 function mapPointer(event) {
   if (!activeMap) return;
   const rect = $("match-map").getBoundingClientRect();
@@ -301,6 +319,15 @@ function renderRuntime(runtime) {
     targetTitle.textContent = "ИИ привязан к локальному игроку этого экземпляра игры";
     targetNote.textContent = target.reason || "Ожидается первый игровой снимок.";
   }
+  const identityIds = [
+    target.game_local_player_id !== null && target.game_local_player_id !== undefined ? `engine.bs #${target.game_local_player_id}` : null,
+    target.network_local_player_id !== null && target.network_local_player_id !== undefined ? `network local #${target.network_local_player_id}` : null,
+    target.bound_player_id !== null && target.bound_player_id !== undefined ? `закреплён #${target.bound_player_id}` : null,
+  ].filter(Boolean);
+  if (identityIds.length) targetNote.textContent += ` Идентификаторы: ${identityIds.join(" · ")}.`;
+  if (target.identity_matches === false) targetNote.textContent += " Ссылки на локального игрока не совпадают.";
+  const health = summary.game_agent_health;
+  if (health && !health.responsive) targetNote.textContent += ` Игровой callback не отвечал ${health.age_s} с.`;
   $("control-target").append(targetTitle, targetNote);
   const seats = Object.entries(summary.seats || {}).map(([role, status]) => {
     const output = summary.model_outputs?.[role] || {};
@@ -379,11 +406,18 @@ function renderControlCenter(summary) {
   }
 }
 
-function renderModelEvents(events) {
+function renderModelEvents(events, stats = {}) {
   const host = $("model-events");
   if (!host) return;
   const safeEvents = Array.isArray(events) ? events : [];
-  $("model-event-count").textContent = safeEvents.length ? `${safeEvents.length} СОБЫТИЙ` : "НЕТ СОБЫТИЙ";
+  const sent = Number(stats.sent_attempts || 0), failed = Number(stats.failed_requests || 0);
+  const answered = Number(stats.received_responses || 0);
+  $("model-event-count").textContent = `СБОИ ЗАПРОСОВ: ${failed}`;
+  $("model-event-count").classList.toggle("error", failed > 0);
+  const summary = $("model-event-summary");
+  const failedByModel = Object.entries(stats.failures_by_model || {}).filter(([, count]) => Number(count) > 0).slice(0, 5);
+  const breakdown = failedByModel.length ? ` · По моделям: ${failedByModel.map(([model, count]) => `${model} — ${count}`).join(", ")}` : "";
+  if (summary) summary.textContent = `Отправлено запросов: ${sent} · Получено ответов: ${answered} · Неуспешных запросов: ${failed} (по последним ${Number(stats.window_events || safeEvents.length)} событиям)${breakdown}`;
   host.replaceChildren();
   if (!safeEvents.length) {
     const empty = document.createElement("div"); empty.className = "event";
@@ -393,9 +427,18 @@ function renderModelEvents(events) {
     const card = document.createElement("article"); card.className = "model-event";
     const head = document.createElement("div"); head.className = "model-event-head";
     const name = document.createElement("b");
+    const phaseLabels = {
+      request_started: "ПОДГОТОВКА ЗАПРОСА",
+      request_sent: "ОТПРАВЛЕНО МОДЕЛИ",
+      request_failed: "ОШИБКА ЗАПРОСА",
+      response_received: "ОТВЕТ МОДЕЛИ",
+      response_invalid: "НЕКОРРЕКТНЫЙ ОТВЕТ",
+      tool_result: "РЕЗУЛЬТАТ ИНСТРУМЕНТА",
+      call_completed: "ВЫЗОВ ЗАВЕРШЁН",
+    };
     const eventTitle = item.phase === "game_action"
       ? `Игровое исполнение · ${labels[item.role] || item.role || "Система"} · ${item.event_kind || "событие"}`
-      : `${labels[item.role] || item.role || "Система"} · ${item.model || "—"} · ${item.phase || "событие"}`;
+      : `${labels[item.role] || item.role || "Система"} · ${item.model || "—"} · ${phaseLabels[item.phase] || item.phase || "событие"}`;
     name.textContent = eventTitle;
     const time = document.createElement("small");
     time.textContent = item.timestamp ? new Date(item.timestamp).toLocaleString() : "—";
@@ -404,6 +447,7 @@ function renderModelEvents(events) {
     const metaParts = [];
     if (item.call_id) metaParts.push(`вызов ${String(item.call_id).slice(0, 10)}`);
     if (item.request_round) metaParts.push(`этап ${item.request_round}`);
+    if (item.attempt) metaParts.push(`попытка ${item.attempt}`);
     if (item.latency_ms !== undefined) metaParts.push(`${item.latency_ms} мс`);
     if (item.usage?.total_tokens !== undefined) metaParts.push(`${item.usage.total_tokens} токенов`);
     if (item.image?.image_width) metaParts.push(`карта ${item.image.image_width}×${item.image.image_height}, seq ${item.image.seq}`);
@@ -415,7 +459,17 @@ function renderModelEvents(events) {
     if (item.error || item.reason) metaParts.push(item.error || item.reason);
     meta.textContent = metaParts.join(" · "); card.append(meta);
     let body = null;
-    if (item.text) body = item.text;
+    if (item.phase === "request_sent" && Array.isArray(item.messages)) {
+      body = `Фактически отправленные сообщения:\n${JSON.stringify(item.messages, null, 2)}`;
+      if (item.messages.some(message => message?.truncated)) body += "\n\nВНИМАНИЕ: текст одного или нескольких сообщений ограничен первыми 8 000 символами.";
+      if (item.image) body += "\n\nК запросу также приложено изображение карты (сам Base64 не сохраняется).";
+      if (Array.isArray(item.tools) && item.tools.length) body += `\n\nСхема инструментов, переданная провайдеру:\n${JSON.stringify(item.tools, null, 2)}`;
+      if (item.tool_choice) body += `\n\nВыбор инструмента: ${JSON.stringify(item.tool_choice)}`;
+    } else if (item.phase === "response_received") {
+      body = `Ответ модели:\n${item.text || "[без текстовой части ответа]"}`;
+      if (item.text_truncated) body += `\n\nВНИМАНИЕ: текст ответа ограничен первыми 8 000 символами (полная длина: ${Number(item.text_chars || 0)} символов).`;
+      if (Array.isArray(item.tool_calls) && item.tool_calls.length) body += `\n\nВызовы инструментов, возвращённые моделью:\n${JSON.stringify(item.tool_calls, null, 2)}`;
+    } else if (item.text) body = item.text;
     else if (item.messages) body = JSON.stringify(item.messages, null, 2);
     else if (item.tool_calls) body = JSON.stringify(item.tool_calls, null, 2);
     else if (item.result) body = JSON.stringify(item.result, null, 2);
@@ -444,6 +498,9 @@ function activateTab(tab) {
     button.classList.toggle("active", active);
     button.setAttribute("aria-selected", active ? "true" : "false");
   });
+  // The map can arrive while its tab is display:none. Recalculate only after
+  // the overview panel has been laid out, otherwise the canvas may stay 1×1.
+  if (tab === "overview") requestAnimationFrame(fitMapCanvas);
 }
 async function refresh() {
   try {
@@ -471,7 +528,7 @@ async function refresh() {
     renderDiagnostics(c, data.config, runtimeData);
     try {
       const eventsResponse = await fetch("/api/model-events", {cache: "no-store"});
-      if (eventsResponse.ok) { const eventData = await eventsResponse.json(); renderModelEvents(eventData.events || []); }
+      if (eventsResponse.ok) { const eventData = await eventsResponse.json(); renderModelEvents(eventData.events || [], eventData.stats || {}); }
       else renderModelEvents([]);
     } catch (_) { renderModelEvents([]); }
     try {

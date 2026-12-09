@@ -6,6 +6,7 @@ import urllib.error
 import urllib.request
 import uuid
 import time
+import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -21,9 +22,31 @@ class OpenAISeatError(RuntimeError):
 
 
 class ModelUnavailableError(OpenAISeatError):
+    """A configured model is temporarily unavailable; retry after cooldown."""
+
     def __init__(self, message: str, *, status: int | None = None):
         super().__init__(message)
         self.status = status
+
+
+class TransientTransportError(OpenAISeatError):
+    """A request failed at the transport layer and can be retried."""
+
+
+class ProviderRejectedRequest(OpenAISeatError):
+    """The provider rejected the request; changing game state is required."""
+
+    def __init__(self, message: str, *, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+
+class InvalidModelResponseError(OpenAISeatError):
+    """The provider returned an unsupported or malformed response."""
+
+
+class SeatCancelledError(OpenAISeatError):
+    """The seat was closed while a request was in progress."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +74,7 @@ class OpenAICompatibleSeat:
         self._written_files: list[str] = []
         self._event_callback: Callable[[dict[str, Any]], Any] | None = None
         self._event_context: dict[str, Any] = {}
+        self._closing = threading.Event()
 
     @property
     def session_id(self) -> str | None:
@@ -65,6 +89,7 @@ class OpenAICompatibleSeat:
             raise OpenAISeatError("OpenAI-compatible seats do not support resuming remote sessions")
         if not self.config.model or not self.config.base_url or not self.config.api_key_env:
             raise OpenAISeatError(f"Не полностью настроен провайдер роли {self.config.role.value}")
+        self._closing.clear()
         self._session_id = uuid.uuid4().hex
         self._started = True
         return self._session_id
@@ -125,12 +150,24 @@ class OpenAICompatibleSeat:
         image_metadata: Mapping[str, Any] | None = None,
         timeout_s: float | None = None,
     ):
+        if self._closing.is_set():
+            raise SeatCancelledError("Сессия модельной роли закрыта")
         context = {}
         if isinstance(request_context, Mapping):
             for key in ("match_id", "observation_seq", "game_s", "valid_until_s"):
                 value = request_context.get(key)
                 if isinstance(value, (str, int)) and not isinstance(value, bool):
                     context[key] = value
+            role_instruction = request_context.get("role_instruction")
+            if isinstance(role_instruction, str) and role_instruction.strip():
+                context["role_instruction"] = role_instruction[:20_000]
+            raw_counts = request_context.get("context_counts")
+            if isinstance(raw_counts, Mapping):
+                context["context_counts"] = {
+                    str(name)[:100]: count
+                    for name, count in raw_counts.items()
+                    if isinstance(name, str) and type(count) is int and 0 <= count <= 1_000_000
+                }
         self._event_context = context
         if image_data_url is not None:
             if not isinstance(image_data_url, str) or not image_data_url.startswith("data:image/png;base64,"):
@@ -232,6 +269,9 @@ class OpenAICompatibleSeat:
                     },
                 },
             }]
+        role_instruction = (request_context or {}).get("role_instruction")
+        if isinstance(role_instruction, str) and role_instruction.strip():
+            system_prompt = f"{system_prompt}\n\nДОЛЖНОСТНАЯ ДИСЦИПЛИНА ЭТОЙ РОЛИ:\n{role_instruction.strip()}"
         user_content: Any = text
         if image_data_url is not None:
             user_content = [
@@ -247,6 +287,8 @@ class OpenAICompatibleSeat:
         last_tool_error: str | None = None
         no_action_summary: str | None = None
         for round_index in range(max_rounds):
+            if self._closing.is_set():
+                raise SeatCancelledError("Запрос отменён при закрытии сессии")
             payload: dict[str, Any] = {
                 "model": self.config.model,
                 "messages": messages,
@@ -261,20 +303,42 @@ class OpenAICompatibleSeat:
             for item in messages:
                 content_value = item.get("content")
                 if isinstance(content_value, str):
-                    visible_messages.append({"role": item.get("role"), "text": content_value[:8000]})
+                    visible_text = content_value
+                    visible_messages.append({
+                        "role": item.get("role"), "text": visible_text[:8000],
+                        "text_chars": len(visible_text), "truncated": len(visible_text) > 8000,
+                    })
                 elif isinstance(content_value, list):
                     text_parts = [part.get("text", "") for part in content_value if isinstance(part, dict) and part.get("type") == "text"]
-                    visible_messages.append({"role": item.get("role"), "text": "\n".join(text_parts)[:8000], "image_attached": any(isinstance(part, dict) and part.get("type") == "image_url" for part in content_value)})
+                    visible_text = "\n".join(text_parts)
+                    visible_messages.append({
+                        "role": item.get("role"), "text": visible_text[:8000],
+                        "text_chars": len(visible_text), "truncated": len(visible_text) > 8000,
+                        "image_attached": any(isinstance(part, dict) and part.get("type") == "image_url" for part in content_value),
+                    })
                 else:
-                    visible_messages.append({"role": item.get("role"), "text": ""})
+                    visible_messages.append({"role": item.get("role"), "text": "", "text_chars": 0, "truncated": False})
             self._emit(
                 "request_started",
                 call_id=call_id,
                 request_round=round_index + 1,
-                messages=visible_messages,
+                message_count=len(visible_messages),
+                message_text_chars=sum(item.get("text_chars", 0) for item in visible_messages),
                 tool_count=len(tools or []),
                 image=image_metadata if image_data_url is not None else None,
                 reasoning_effort=payload.get("reasoning_effort"),
+                # Exact character/byte sizes are cheaper and more reliable than a
+                # local token estimate. Provider token usage is recorded on reply.
+                system_prompt_chars=len(system_prompt),
+                user_prompt_chars=len(text),
+                user_prompt_bytes=len(text.encode("utf-8")),
+                role_instruction_chars=(
+                    len(role_instruction) if isinstance(role_instruction, str) else 0
+                ),
+                context_counts=(
+                    dict(request_context.get("context_counts", {}))
+                    if isinstance(request_context, Mapping) and isinstance(request_context.get("context_counts"), Mapping) else {}
+                ),
             )
             request_started = time.monotonic()
             raw = None
@@ -285,19 +349,46 @@ class OpenAICompatibleSeat:
             # flight; its result must not mutate the replacement generation.
             rotation = self._model_rotation
             candidates = rotation.candidates()
-            for candidate in candidates:
-                payload["model"] = candidate
-                request = urllib.request.Request(
-                    url,
-                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                    headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json", "Accept": "application/json"},
-                    method="POST",
-                )
+            for attempt_index, candidate in enumerate(candidates, 1):
                 try:
+                    if self._closing.is_set():
+                        raise SeatCancelledError("Запрос отменён при закрытии сессии")
                     if self._throttle is not None:
                         self._throttle.wait_turn()
+                    if self._closing.is_set():
+                        raise SeatCancelledError("Запрос отменён при закрытии сессии")
+                    payload["model"] = candidate
+                    # Serialize once for this exact model candidate. The same bytes
+                    # are sent and measured; image Base64 is never serialized again
+                    # merely to populate diagnostics.
+                    request_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                    request = urllib.request.Request(
+                        url,
+                        data=request_body,
+                        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json", "Accept": "application/json"},
+                        method="POST",
+                    )
+                    # Count/log the attempt only when it is about to be handed to the
+                    # HTTP opener; waiting in the local throttle is not a sent request.
+                    self._emit(
+                        "request_sent",
+                        call_id=call_id,
+                        request_round=round_index + 1,
+                        attempt=attempt_index,
+                        model=candidate,
+                        messages=visible_messages,
+                        tools=tools or [],
+                        tool_choice=payload.get("tool_choice"),
+                        stream=payload.get("stream"),
+                        tool_count=len(tools or []),
+                        image=image_metadata if image_data_url is not None else None,
+                        reasoning_effort=payload.get("reasoning_effort"),
+                        request_payload_bytes=len(request_body),
+                    )
                     with self._opener(request, timeout=timeout_s or 120) as response:
                         raw = response.read(2_000_001)
+                    if self._closing.is_set():
+                        raise SeatCancelledError("Ответ отброшен при закрытии сессии")
                     model_used = candidate
                     rotation.succeeded(candidate)
                     break
@@ -335,16 +426,20 @@ class OpenAICompatibleSeat:
                         )
                         continue
                     if image_data_url is not None and exc.code in {400, 415, 422}:
-                        raise OpenAISeatError(
+                        raise ProviderRejectedRequest(
                             f"{self.config.role.value}: провайдер отклонил изображение (HTTP {exc.code}); "
-                            "проверьте поддержку image_url моделью и провайдером."
+                            "проверьте поддержку image_url моделью и провайдером.",
+                            status=exc.code,
                         ) from None
                     if not self.config.compatibility_mode and exc.code in {400, 404, 422}:
-                        raise OpenAISeatError(
+                        raise ProviderRejectedRequest(
                             f"{self.config.role.value}: провайдер не принял tool calling (HTTP {exc.code}); "
-                            "включите режим совместимости для этой роли."
+                            "включите режим совместимости для этой роли.",
+                            status=exc.code,
                         ) from None
-                    raise OpenAISeatError(f"{self.config.role.value}: HTTP {exc.code}") from None
+                    raise ProviderRejectedRequest(
+                        f"{self.config.role.value}: HTTP {exc.code}", status=exc.code
+                    ) from None
                 except (urllib.error.URLError, OSError, TimeoutError) as exc:
                     self._emit(
                         "request_failed",
@@ -354,7 +449,9 @@ class OpenAICompatibleSeat:
                         latency_ms=round((time.monotonic() - request_started) * 1000, 1),
                         error=type(exc).__name__,
                     )
-                    raise OpenAISeatError(f"{self.config.role.value}: ошибка соединения: {type(exc).__name__}") from None
+                    raise TransientTransportError(
+                        f"{self.config.role.value}: ошибка соединения: {type(exc).__name__}"
+                    ) from None
             if raw is None:
                 if last_rotation_error is not None:
                     raise last_rotation_error
@@ -367,7 +464,11 @@ class OpenAICompatibleSeat:
                 rotation=rotation.snapshot(),
             )
             if len(raw) > 2_000_000:
-                raise OpenAISeatError("Ответ провайдера превысил допустимый размер")
+                self._emit("response_invalid", call_id=call_id, request_round=round_index + 1, model=model_used,
+                           error="response_too_large")
+                raise InvalidModelResponseError("Ответ провайдера превысил допустимый размер")
+            if self._closing.is_set():
+                raise SeatCancelledError("Ответ отброшен при закрытии сессии")
             try:
                 data = json.loads(raw.decode("utf-8"))
                 choice = data["choices"][0]
@@ -381,13 +482,15 @@ class OpenAICompatibleSeat:
                 reasoning_summary = message.get("reasoning_summary")
             except (ValueError, KeyError, IndexError, TypeError, UnicodeError):
                 self._emit("response_invalid", call_id=call_id, request_round=round_index + 1)
-                raise OpenAISeatError("Провайдер вернул ответ неизвестного формата") from None
+                raise InvalidModelResponseError("Провайдер вернул ответ неизвестного формата") from None
             if isinstance(content, list):
                 content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
             if content is None:
                 content = ""
             if not isinstance(content, str):
-                raise OpenAISeatError("Провайдер вернул пустой или неподдерживаемый ответ")
+                self._emit("response_invalid", call_id=call_id, request_round=round_index + 1, model=model_used,
+                           error="unsupported_content_type")
+                raise InvalidModelResponseError("Провайдер вернул пустой или неподдерживаемый ответ")
             safe_calls = []
             for call in tool_calls if isinstance(tool_calls, list) else []:
                 if not isinstance(call, dict):
@@ -415,6 +518,8 @@ class OpenAICompatibleSeat:
                 model=model_used,
                 latency_ms=round((time.monotonic() - request_started) * 1000, 1),
                 text=content,
+                text_chars=len(content),
+                text_truncated=len(content) > 8_000,
                 tool_calls=safe_calls,
                 finish_reason=finish_reason,
                 usage=safe_usage,
@@ -426,6 +531,8 @@ class OpenAICompatibleSeat:
                     if self._written_files:
                         self._emit("call_completed", call_id=call_id, stop_reason="tool_calls_completed", written_files=list(self._written_files))
                         return SeatReply(self._session_id, content, "tool_calls_completed", tuple(self._written_files))
+                    self._emit("response_invalid", call_id=call_id, request_round=round_index + 1,
+                               model=model_used, error="required_tool_call_missing")
                     raise OpenAISeatError(
                         f"{self.config.role.value}: модель не вызвала write_json_file. "
                         "Если провайдер не поддерживает tool calling, включите режим совместимости для этой роли."
@@ -433,10 +540,16 @@ class OpenAICompatibleSeat:
                 self._emit("call_completed", call_id=call_id, stop_reason="completed", written_files=[])
                 return SeatReply(self._session_id, content, "completed")
             if self.config.compatibility_mode:
+                self._emit("response_invalid", call_id=call_id, request_round=round_index + 1,
+                           model=model_used, error="tool_calls_in_compatibility_mode")
                 raise OpenAISeatError("Внутренняя ошибка: tool calls получены в режиме совместимости")
             messages.append({"role": "assistant", "content": content or None, "tool_calls": tool_calls})
             for call in tool_calls:
+                if self._closing.is_set():
+                    raise SeatCancelledError("Вызов инструмента отменён при закрытии сессии")
                 if len(self._written_files) >= 30:
+                    self._emit("response_invalid", call_id=call_id, request_round=round_index + 1,
+                               model=model_used, error="tool_call_limit_exceeded")
                     raise OpenAISeatError("За один ответ разрешено не более 30 файлов")
                 tool_call_id = str(call.get("id", ""))
                 function = call.get("function", {})
@@ -467,7 +580,9 @@ class OpenAICompatibleSeat:
             self._emit("call_completed", call_id=call_id, stop_reason="tool_cycle_limit", written_files=list(self._written_files))
             return SeatReply(self._session_id, "Лимит циклов tool calling достигнут; созданные файлы переданы runtime.", "tool_calls_completed", tuple(self._written_files))
         if last_tool_error:
+            self._emit("response_invalid", call_id=call_id, error="tool_write_rejected")
             raise OpenAISeatError(f"Инструмент отклонил запись: {last_tool_error}")
+        self._emit("response_invalid", call_id=call_id, error="tool_cycle_limit_without_files")
         raise OpenAISeatError("Модель превысила лимит циклов tool calling, не создав игровых файлов")
 
     def _write_role_file(self, arguments: object) -> str:
@@ -501,7 +616,15 @@ class OpenAICompatibleSeat:
         return relative
 
     def close(self, timeout_s: float | None = None) -> None:
+        # urllib cannot safely interrupt an already-running socket read. Mark the
+        # seat as closing so the worker will not begin another round/tool action
+        # after that read returns, and detach diagnostics before the runtime exits.
+        self._closing.set()
         self._started = False
+        self._event_callback = None
 
     def cancel(self) -> bool:
-        return False
+        self._closing.set()
+        self._started = False
+        self._event_callback = None
+        return True

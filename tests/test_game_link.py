@@ -121,6 +121,57 @@ class GameLinkTests(unittest.TestCase):
         self.assertIsNone(link.observations.previous)
         self.assertEqual(link.control_context["status"], "blocked")
 
+    def test_control_context_preserves_all_local_player_identity_ids(self):
+        link = GameLink()
+        link._dispatch({"type": "match", "match_id": "m1"})
+        link._accept_control_context({
+            "status": "active", "source": "local_player", "role": "host",
+            "team_id": 4, "match_id": "m1", "message": "local player confirmed",
+            "game_local_player_id": 4, "bound_player_id": 4,
+            "network_local_player_id": 4, "identity_matches": True,
+        })
+        self.assertEqual(link.control_context["game_local_player_id"], 4)
+        self.assertEqual(link.control_context["bound_player_id"], 4)
+        self.assertEqual(link.control_context["network_local_player_id"], 4)
+        self.assertIs(link.control_context["identity_matches"], True)
+
+    def test_game_thread_health_heartbeat_is_match_scoped_and_exposes_age(self):
+        link = GameLink()
+        link._dispatch({"type": "match", "match_id": "m1"})
+        heartbeat = {
+            "type": "health", "match_id": "m1", "tick": 120,
+            "game_ms": 45000, "control_status": "blocked",
+            "control_reason": "network_local_player_mismatch",
+            "game_local_player_id": 2, "bound_player_id": 4,
+            "network_local_player_id": 4, "identity_matches": False,
+            "pending_commands": 0, "delegated_units": 12,
+            "last_callback_error_stage": "emit_state",
+            "last_callback_error": "NullPointerException: snapshot unavailable",
+            "last_callback_error_at": 123456,
+        }
+        link._dispatch(heartbeat)
+        health = link.agent_health_summary()
+        self.assertTrue(health["responsive"])
+        self.assertEqual(health["tick"], 120)
+        self.assertEqual(health["game_local_player_id"], 2)
+        self.assertEqual(health["network_local_player_id"], 4)
+        self.assertIs(health["identity_matches"], False)
+        self.assertEqual(health["last_callback_error_stage"], "emit_state")
+        self.assertEqual(health["last_callback_error"], "NullPointerException: snapshot unavailable")
+        with self.assertRaisesRegex(ValueError, "different match"):
+            link._accept_health(dict(heartbeat, match_id="m2"))
+
+    def test_new_match_discards_previous_game_thread_heartbeat(self):
+        link = GameLink()
+        link._accept_health({
+            "type": "health", "match_id": "old", "tick": 5,
+            "game_ms": 1000, "control_status": "waiting",
+            "pending_commands": 0, "delegated_units": 0,
+        })
+        self.assertIsNotNone(link.agent_health_summary())
+        link._dispatch({"type": "match", "match_id": "new"})
+        self.assertIsNone(link.agent_health_summary())
+
     def test_dedicated_server_role_is_reported_as_server_not_host(self):
         link = GameLink()
         link._dispatch({"type": "match", "match_id": "m1"})
@@ -340,6 +391,30 @@ class GameLinkTests(unittest.TestCase):
                 )
                 with self.assertRaisesRegex(RuntimeError, "local-player identity is confirmed"):
                     link.send(command)
+
+    def test_current_order_coordinates_and_build_type_survive_snapshot_parsing(self):
+        link = GameLink()
+        activate_local_player(link)
+        link._accept_map(MAP)
+        snapshot = dict(SNAPSHOT)
+        own = dict(SNAPSHOT["own"][0])
+        own["current_order"] = {
+            "kind": "build",
+            "x": 17,
+            "y": 23,
+            "build_type": "landFactory",
+        }
+        snapshot["own"] = [own]
+        link._accept_snapshot(snapshot)
+
+        unit = link.observations.latest.own[0]
+        self.assertEqual(unit.action, "build")
+        self.assertEqual(unit.current_order.summary(), {
+            "kind": "build", "x": 17, "y": 23, "build_type": "landFactory",
+        })
+        self.assertEqual(link.observations.latest.own[0].summary()["current_order"], {
+            "kind": "build", "x": 17, "y": 23, "build_type": "landFactory",
+        })
 
     def test_non_positive_or_duplicate_ids_never_reach_socket(self):
         agent = FakeAgent()

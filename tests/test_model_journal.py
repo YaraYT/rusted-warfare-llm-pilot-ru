@@ -52,6 +52,21 @@ class ModelEventJournalTests(unittest.TestCase):
             self.assertEqual(journal.recent(10), [])
             self.assertEqual(path.read_text(encoding="utf-8"), "")
 
+    def test_request_counters_count_sent_attempts_failures_and_responses(self):
+        journal = ModelEventJournal(max_events=20)
+        journal.publish({"phase": "request_sent", "role": "land", "model": "vendor/a"})
+        journal.publish({"phase": "request_failed", "role": "land", "model": "vendor/a"})
+        journal.publish({"phase": "request_sent", "role": "build", "model": "vendor/b"})
+        journal.publish({"phase": "response_invalid", "role": "build", "model": "vendor/b"})
+        journal.publish({"phase": "response_received", "role": "commander", "model": "vendor/c"})
+        stats = journal.stats()
+        self.assertEqual(stats["sent_attempts"], 2)
+        self.assertEqual(stats["failed_requests"], 2)
+        self.assertEqual(stats["received_responses"], 1)
+        self.assertEqual(stats["failures_by_role"], {"land": 1, "build": 1})
+        self.assertEqual(stats["failures_by_model"], {"vendor/a": 1, "vendor/b": 1})
+        self.assertEqual(stats["attempts_by_role"], {"land": 1, "build": 1})
+
     def test_invalid_limit_is_rejected(self):
         journal = ModelEventJournal()
         with self.assertRaises(ValueError):

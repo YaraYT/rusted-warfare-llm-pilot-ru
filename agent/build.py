@@ -17,7 +17,11 @@ ROOT = Path(__file__).resolve().parent
 SOURCES = ROOT / "sources.txt"
 MANIFEST = ROOT / "manifest.txt"
 CLASSES = ROOT / "classes"
-DEFAULT_GAME_DIR = Path("D:/SteamLibrary/steamapps/common/Rusted Warfare")
+REPO_ROOT = ROOT.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from bridge.rts.game_launcher import configured_game_directory, discover_game_dir
+
 DEFAULT_DIST = ROOT / "dist"
 AGENT_CLASS = "rw/rebuild/agent/Agent.class"
 
@@ -103,31 +107,37 @@ def resolve_game_dir() -> Path:
     if configured:
         path = Path(configured).expanduser()
         if not path.is_absolute():
-            path = ROOT / path
+            path = REPO_ROOT / path
         if valid_game_dir(path):
             return path.resolve()
-        fail(f"Invalid GAME_DIR: {path}\nExpected game-lib.jar in that directory.")
+        fail(f"Некорректный GAME_DIR: {path}\nВ этой папке должен находиться game-lib.jar.")
 
-    if valid_game_dir(DEFAULT_GAME_DIR):
-        return DEFAULT_GAME_DIR.resolve()
+    try:
+        return discover_game_dir(
+            REPO_ROOT, configured_game_directory(REPO_ROOT / "config.toml")
+        )
+    except RuntimeError as discovery_error:
+        message = (
+            "Не удалось найти Rusted Warfare автоматически. Укажите GAME_DIR "
+            "или задайте [game].directory в config.toml. Введите папку с game-lib.jar:"
+        )
+        if not sys.stdin.isatty():
+            fail(f"{message}\n{discovery_error}")
+        print(message, file=sys.stderr)
 
-    message = "Rusted Warfare was not found. Enter the folder containing game-lib.jar:"
-    if not sys.stdin.isatty():
-        fail(message + "\nSet GAME_DIR and run again.")
-    print(message, file=sys.stderr)
     while True:
         try:
             raw = input("> ").strip()
         except EOFError:
-            fail("No game directory was provided.")
+            fail("Папка игры не указана.")
         if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
             raw = raw[1:-1]
         path = Path(os.path.expandvars(raw)).expanduser()
         if not path.is_absolute():
-            path = ROOT / path
+            path = REPO_ROOT / path
         if valid_game_dir(path):
             return path.resolve()
-        print(f"Invalid game directory: {path}", file=sys.stderr)
+        print(f"Некорректная папка игры: {path}", file=sys.stderr)
 
 
 def read_sources() -> list[tuple[Path, Path]]:

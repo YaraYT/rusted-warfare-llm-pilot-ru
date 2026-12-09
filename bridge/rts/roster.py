@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Iterable, Mapping
 
@@ -57,7 +57,7 @@ class Assignment:
 @dataclass(frozen=True, slots=True)
 class AssignmentReport:
     assigned: tuple[Assignment, ...] = ()
-    skipped: Mapping[UnitId, str] = MappingProxyType({})
+    skipped: Mapping[UnitId, str] = field(default_factory=lambda: MappingProxyType({}))
     errors: tuple[str, ...] = ()
 
 

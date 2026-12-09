@@ -518,6 +518,57 @@ if __name__ == "__main__":
     unittest.main()
 
 class OpenAICompatibleSeatTests(unittest.TestCase):
+    def test_close_cancels_an_inflight_request_before_any_followup_action(self):
+        import json
+        import os
+        import threading
+        from unittest.mock import patch
+        from bridge.rts.seats.openai import (
+            OpenAICompatibleSeat, OpenAISeatConfig, SeatCancelledError,
+        )
+        from bridge.rts.contracts import Role
+
+        entered = threading.Event()
+        release = threading.Event()
+        events = []
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, size):
+                return json.dumps({"choices": [{"message": {"content": "late answer"}}]}).encode()
+        def opener(request, timeout):
+            entered.set()
+            release.wait(timeout=2)
+            return Response()
+
+        seat = OpenAICompatibleSeat(
+            OpenAISeatConfig(Role.LAND, "m", "https://provider.test/v1", "CANCEL_KEY", "none"),
+            ".", opener=opener,
+        )
+        seat.set_event_callback(events.append)
+        failures = []
+        with patch.dict(os.environ, {"CANCEL_KEY": "secret"}):
+            seat.start()
+            worker = threading.Thread(
+                target=lambda: self._capture_exception(seat, failures), daemon=True
+            )
+            worker.start()
+            self.assertTrue(entered.wait(timeout=1))
+            seat.cancel()
+            release.set()
+            worker.join(timeout=2)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(len(failures), 1)
+        self.assertIsInstance(failures[0], SeatCancelledError)
+        self.assertFalse(any(event["phase"] == "response_received" for event in events))
+
+    @staticmethod
+    def _capture_exception(seat, failures):
+        try:
+            seat.prompt("test")
+        except Exception as exc:
+            failures.append(exc)
+
     def test_role_seat_uses_openai_chat_completions_and_configured_key(self):
         import json
         import os
@@ -657,6 +708,94 @@ class OpenAICompatibleSeatTests(unittest.TestCase):
             self.assertEqual(reply.text, "Нет безопасной задачи.")
             self.assertEqual(reply.written_files, ())
 
+
+    def test_role_instruction_reaches_system_prompt_and_prompt_metrics_are_recorded(self):
+        import json
+        import os
+        from unittest.mock import patch
+        from bridge.rts.seats.openai import OpenAICompatibleSeat, OpenAISeatConfig
+        from bridge.rts.contracts import Role
+
+        captured = {}
+        events = []
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, size):
+                return json.dumps({"choices": [{"message": {"content": "Принято."}, "finish_reason": "stop"}]}).encode()
+
+        def opener(request, timeout):
+            captured["payload"] = json.loads(request.data)
+            return Response()
+
+        prompt = json.dumps({
+            "role": "land",
+            "facts": {
+                "own": [{"id": 1}, {"id": 2}],
+                "visible_enemies": [{"id": 9}],
+                "allies": [],
+                "changes": {"enemy_moved": [{"id": 9}]},
+            },
+            "tasks": [{"task_id": "t1"}],
+            "inbox": [{"message_id": "m1"}],
+            "journal": [],
+            "roster": [{"squad_id": "L1"}],
+        }, ensure_ascii=False, separators=(",", ":"))
+        role_instruction = "ТЕСТОВАЯ ДИСЦИПЛИНА РОЛИ LAND"
+        seat = OpenAICompatibleSeat(
+            OpenAISeatConfig(Role.LAND, "test-model", "https://provider.test/v1", "ROLE_KEY", "none"),
+            ".", opener=opener,
+        )
+        seat.set_event_callback(events.append)
+        with patch.dict(os.environ, {"ROLE_KEY": "secret"}):
+            seat.start()
+            reply = seat.prompt_with_context(
+                prompt,
+                request_context={
+                    "role_instruction": role_instruction,
+                    "context_counts": {
+                        "facts.own": 2,
+                        "facts.visible_enemies": 1,
+                        "facts.allies": 0,
+                        "facts.changes.enemy_moved": 1,
+                        "tasks": 1,
+                        "inbox": 1,
+                        "journal": 0,
+                        "roster": 1,
+                    },
+                },
+            )
+        self.assertEqual(reply.text, "Принято.")
+        system_prompt = captured["payload"]["messages"][0]["content"]
+        self.assertIn(role_instruction, system_prompt)
+        event = next(item for item in events if item["phase"] == "request_started")
+        sent = next(item for item in events if item["phase"] == "request_sent")
+        self.assertEqual(sent["model"], "test-model")
+        self.assertEqual(sent["messages"][0]["role"], "system")
+        self.assertIn(role_instruction, sent["messages"][0]["text"])
+        self.assertEqual(sent["messages"][1]["role"], "user")
+        self.assertEqual(sent["messages"][1]["text"], prompt)
+        self.assertEqual(sent["tools"], [])
+        self.assertIs(sent["stream"], False)
+        self.assertFalse(sent["messages"][1]["truncated"])
+        self.assertEqual(event["user_prompt_chars"], len(prompt))
+        self.assertEqual(event["user_prompt_bytes"], len(prompt.encode("utf-8")))
+        self.assertEqual(event["role_instruction_chars"], len(role_instruction))
+        self.assertEqual(event["context_counts"], {
+            "facts.own": 2,
+            "facts.visible_enemies": 1,
+            "facts.allies": 0,
+            "facts.changes.enemy_moved": 1,
+            "tasks": 1,
+            "inbox": 1,
+            "journal": 0,
+            "roster": 1,
+        })
+        self.assertGreater(event["system_prompt_chars"], len(role_instruction))
+        self.assertNotIn("messages", event)
+        self.assertNotIn("request_payload_bytes", event)
+        self.assertGreater(sent["request_payload_bytes"], event["user_prompt_bytes"])
+        seat.close()
 
     def test_multimodal_payload_and_request_context_are_journaled_without_base64(self):
         import json

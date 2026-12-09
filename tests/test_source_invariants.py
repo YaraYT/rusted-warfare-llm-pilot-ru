@@ -15,16 +15,17 @@ class SourceInvariantTests(unittest.TestCase):
             "auto_military",
             "auto_production",
         )
+        generated = {".git", ".venv", "venv", "node_modules", "__pycache__", "dist", "classes", "matches", "logs"}
         for path in root.rglob("*.py"):
-            if "tests" in path.parts:
+            if "tests" in path.parts or any(part in generated for part in path.parts):
                 continue
-            text = path.read_text(encoding="utf-8")
+            text = path.read_text(encoding="utf-8", errors="replace")
             for name in forbidden:
                 self.assertNotIn(name, text, f"legacy decision hook {name} found in {path}")
         for path in root.rglob("*"):
             if not path.is_file() or path.name in {"secret.toml", ".env"}:
                 continue
-            if any(part in {".git", "dist", "classes", "matches", "logs"} for part in path.parts):
+            if any(part in generated for part in path.parts):
                 continue
             if path.suffix not in {".py", ".toml", ".java", ".md", ".bat", ".sh"}:
                 continue
